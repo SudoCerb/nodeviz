@@ -17,6 +17,11 @@
 - **Install DAGtracer without reloading.** When `dgt` is missing, NodeViz looks for it again when you come back to the canvas tab or to the VS Code window (at most every 10 seconds, and only while it is missing). Install it in a terminal, click back on the canvas, and *Trace column…* is there; the status bar says *NodeViz: DAGtracer is ready*.
 - README: what each optional tool adds (dbt for the dbt commands, DAGtracer for *Trace column…*) and how to install DAGtracer.
 
+**dbt commands on Windows**
+
+- **PowerShell and cmd get lines they can run.** NodeViz writes the dbt line for the shell your terminals use. A Windows path in `nodeviz.dbt.executable` (such as `C:\…\.venv\Scripts\dbt.exe`) now runs in PowerShell instead of failing with *Unexpected token*; a path with spaces runs as `& 'C:\…\dbt.exe' build`. `nodeviz.dbt.envFile` is loaded in PowerShell too. In cmd it is not loaded, and NodeViz says so. Linux, macOS, WSL and Git Bash get the same lines as before.
+- **The first command no longer comes before the venv.** A new *NodeViz* terminal waits until its shell is ready (VS Code 1.93 or newer, at most 4 seconds) before typing, so a `.venv` that the Python extension activates is there first. This fixes *dbt is not recognized* on the first click. Quick clicks are typed in the order you made them.
+
 ## 0.3.1 (preview)
 
 - **Settings are now `nodeviz.*`** (were `dbtFlow.*`), and the layout file is `.nodeviz.json` (was `.dbtflow.json`). Old settings still work when the new one is not set, and NodeViz says so once. The old layout file is read and moved to `.nodeviz.json` the first time you change something on the canvas. Command ids are `nodeviz.*` too; update any keyboard shortcuts you made for them.

@@ -231,6 +231,80 @@ test('extension activates, renders HTML and handles canvas messages', async () =
   assert.equal(fake.warnings.filter((w) => w.startsWith('ERR')).length, 0, fake.warnings.join('\n'));
 });
 
+test('dbt on Windows PowerShell: waits for the shell, then types PowerShell lines in click order', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nodeviz-ps-'));
+  fs.writeFileSync(path.join(root, 'dbt_project.yml'), 'name: demo\n');
+  fs.mkdirSync(path.join(root, 'models'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'models', 'fct_orders.sql'), 'select 1 as id\n');
+  const fake = makeVscode(root, []);
+  const values = {
+    openOnStartup: true,
+    'dbt.executable': 'C:\\Users\\Ola Nordmann\\venv\\Scripts\\dbt.exe',
+    'dbt.envFile': 'C:\\creds\\db.env',
+  };
+  fake.vscode.workspace.getConfiguration = () => ({ get: (k) => values[k], update: async () => {} });
+  fake.vscode.env = { shell: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' };
+  let integrationListener = null;
+  fake.vscode.window.onDidChangeTerminalShellIntegration = (fn) => {
+    integrationListener = fn;
+    return { dispose: () => (integrationListener = null) };
+  };
+  const origLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    if (request === 'vscode') return fake.vscode;
+    return origLoad.call(this, request, ...rest);
+  };
+  delete require.cache[require.resolve('../extension')];
+  const ext = require('../extension');
+  Module._load = origLoad;
+  let onMessage = null;
+  fake.handlers.webview = {
+    cspSource: 'vscode-resource:',
+    asWebviewUri: (u) => 'vscode-resource:' + u.fsPath,
+    postMessage: () => Promise.resolve(true),
+    onDidReceiveMessage: (fn) => ((onMessage = fn), { dispose() {} }),
+  };
+  const context = {
+    subscriptions: [],
+    extensionUri: { fsPath: path.join(__dirname, '..') },
+    workspaceState: { get: () => undefined, update: async () => {} },
+  };
+  ext.activate(context);
+  await new Promise((r) => setTimeout(r, 700));
+  onMessage({ type: 'ready' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Two quick clicks while the new terminal's shell is still starting.
+  onMessage({ type: 'dbt', command: 'build', id: 'fct_orders' });
+  onMessage({ type: 'dbt', command: 'docs generate' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fake.handlers.terminals.length, 1);
+  const term = fake.handlers.terminals[0];
+  assert.equal(term.shown > 0, true, 'the terminal is shown at once');
+  assert.deepEqual(term.sent, [], 'nothing is typed before the shell is ready');
+  assert.equal(typeof integrationListener, 'function');
+
+  // Another terminal getting ready does not count.
+  integrationListener({ terminal: {} });
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(term.sent, []);
+
+  integrationListener({ terminal: term });
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(integrationListener, null, 'the listener is removed');
+  assert.equal(term.sent.length, 3, term.sent.join('\n'));
+  assert.match(term.sent[0], /^Get-Content -LiteralPath C:\\creds\\db\.env \| ForEach-Object/);
+  assert.equal(term.sent[1], "& 'C:\\Users\\Ola Nordmann\\venv\\Scripts\\dbt.exe' build --select +fct_orders");
+  assert.equal(term.sent[2], "& 'C:\\Users\\Ola Nordmann\\venv\\Scripts\\dbt.exe' docs generate");
+
+  // The terminal is ready now: the next click is typed straight away.
+  onMessage({ type: 'dbt', command: 'run', id: 'fct_orders' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(term.sent.at(-1), "& 'C:\\Users\\Ola Nordmann\\venv\\Scripts\\dbt.exe' run --select +fct_orders");
+  assert.equal(fake.warnings.length, 0, fake.warnings.join('\n'));
+  for (const s of context.subscriptions) s.dispose && s.dispose();
+});
+
 test('a dbt project added after the folder was opened is picked up without a reload', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nodeviz-late-'));
   fs.writeFileSync(path.join(root, 'README.md'), '# empty repo\n');
