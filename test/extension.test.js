@@ -70,6 +70,10 @@ function makeVscode(wsRoot, answers) {
       },
       showErrorMessage: (m) => warnings.push('ERR ' + m),
       setStatusBarMessage: () => {},
+      onDidChangeWindowState: (fn) => {
+        handlers.windowState = fn;
+        return { dispose() {} };
+      },
       createTerminal: (opts) => {
         const term = { opts, sent: [], shown: 0, exitStatus: undefined, sendText(t) { term.sent.push(t); }, show() { term.shown += 1; } };
         handlers.terminals = (handlers.terminals || []).concat(term);
@@ -82,6 +86,7 @@ function makeVscode(wsRoot, answers) {
           type, title, showOptions, options, viewColumn: showOptions.viewColumn,
           webview: handlers.webview,
           reveal() { panel.revealed = (panel.revealed || 0) + 1; },
+          onDidChangeViewState(fn) { panel.viewState = fn; },
           onDidDispose() {},
         };
         handlers.panels.push(panel);
@@ -153,6 +158,13 @@ test('extension activates, renders HTML and handles canvas messages', async () =
   assert.equal(panel.revealed, 1);
   assert.match(webview.html, /Content-Security-Policy/);
   assert.match(webview.html, /media\/main\.js/);
+  // Coming back to the canvas or the window looks for missing tools again, quietly.
+  assert.equal(typeof panel.viewState, 'function');
+  assert.equal(typeof fake.handlers.windowState, 'function');
+  panel.viewState({ webviewPanel: { active: true } });
+  fake.handlers.windowState({ focused: true });
+  panel.viewState({ webviewPanel: { active: false } });
+  await new Promise((r) => setTimeout(r, 20));
 
   const send = async (m) => {
     onMessage(m);
