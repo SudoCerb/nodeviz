@@ -21,6 +21,7 @@
 
 - **PowerShell and cmd get lines they can run.** NodeViz writes the dbt line for the shell your terminals use. A Windows path in `nodeviz.dbt.executable` (such as `C:\…\.venv\Scripts\dbt.exe`) now runs in PowerShell instead of failing with *Unexpected token*; a path with spaces runs as `& 'C:\…\dbt.exe' build`. `nodeviz.dbt.envFile` is loaded in PowerShell too. In cmd it is not loaded, and NodeViz says so. Linux, macOS, WSL and Git Bash get the same lines as before.
 - **The first command no longer comes before the venv.** A new *NodeViz* terminal waits until its shell is ready (VS Code 1.93 or newer, at most 4 seconds) before typing, so a `.venv` that the Python extension activates is there first. This fixes *dbt is not recognized* on the first click. Quick clicks are typed in the order you made them.
+- README: setting up dbt and DAGtracer on Windows, and what to do about *dbt is not recognized*.
 
 ## 0.3.1 (preview)
 

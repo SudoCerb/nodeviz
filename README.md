@@ -144,6 +144,29 @@ which dbt                          # which dbt this terminal finds
 source ~/.venvs/dbt/bin/activate   # use the venv in this terminal
 ```
 
+#### On Windows
+
+NodeViz works in VS Code on Windows with the default PowerShell terminal. The steps are the same; only the commands differ. In PowerShell, in your project folder:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install dbt-core dbt-duckdb   # or your adapter
+.venv\Scripts\dbt --version
+```
+
+With the Python extension and `.venv` as the selected interpreter, every new terminal activates `.venv`, including the NodeViz one: NodeViz waits for that before typing, so plain `dbt` works and no setting is needed. Otherwise set `nodeviz.dbt.executable` to the full path, `C:\Users\you\my-project\.venv\Scripts\dbt.exe`. In the Settings editor, type it as is. In `settings.json`, double every backslash: `"C:\\Users\\you\\my-project\\.venv\\Scripts\\dbt.exe"`.
+
+For **Trace column…**, install DAGtracer with uv (Git must be installed too):
+
+```powershell
+python -m pip install uv
+python -m uv tool install git+https://github.com/alexD1990/DAGtracer
+```
+
+uv puts `dgt.exe` in `%USERPROFILE%\.local\bin`. NodeViz looks there itself, so click back on the canvas and *Trace column…* appears.
+
+`nodeviz.dbt.envFile` works in PowerShell (same `KEY=VALUE` and `export` lines). In a **cmd** terminal it is not loaded; NodeViz says so. On WSL, follow the Linux steps above inside WSL.
+
 #### NodeViz settings
 
 Add settings to `.vscode/settings.json` **in the folder you opened** in VS Code (not in a subfolder: VS Code ignores `.vscode/` anywhere else):
@@ -207,6 +230,7 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 | --- | --- |
 | No canvas | Open the folder that holds `dbt_project.yml` (or a parent), then **NodeViz: Open Canvas** |
 | ▶ runs the wrong dbt, or `command not found` | Set `nodeviz.dbt.executable` to the full path, in `.vscode/settings.json` of the opened folder |
+| Windows: `dbt is not recognized` | dbt is in a `.venv` that is not active in the NodeViz terminal. Pick `.venv` as the Python interpreter, or set `nodeviz.dbt.executable` to `…\.venv\Scripts\dbt.exe`. Then close the **NodeViz** terminal |
 | dbt works in the NodeViz terminal but fails in yours (an `ImportError`, or another version) | Your terminal finds another `dbt`. Run `which dbt`, then `source ~/.venvs/dbt/bin/activate` |
 | `Env var required but not provided` | Set `nodeviz.dbt.envFile`, then close the **NodeViz** terminal so it reloads the file |
 | `unable to infer all dependencies` | A stale parse cache: **▶ → clean**, then **▶ → deps** if you use packages, and run again |
@@ -247,7 +271,7 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 | `nodeviz.addToModelsYml` | `true` | On *Create file*, add `- name: <model>` with an empty `description` to the folder's models `.yml` (for example `_marts__models.yml`). Only when the folder has exactly one `.yml` with a `models:` list; undo removes it again. |
 | `nodeviz.dbt.executable` | `dbt` | The dbt command, or its full path. |
 | `nodeviz.dbt.target` | empty | Added as `--target` to every dbt command. Empty uses the profile's default. |
-| `nodeviz.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal. |
+| `nodeviz.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal (bash, zsh, PowerShell; not cmd). |
 | `nodeviz.integrations.dagtracer.enabled` | `true` | Offer column tracing when `dgt` is installed. |
 | `nodeviz.integrations.dagtracer.executable` | `dgt` | The `dgt` command, or its full path. With the default, NodeViz also looks in `~/.local/bin` (where `uv tool install` and `pipx` put it). |
 | `nodeviz.integrations.dagtracer.timeoutSeconds` | `120` | Stop a trace that takes longer than this. |
