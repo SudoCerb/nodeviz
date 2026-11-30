@@ -31,6 +31,41 @@ function integrationUis(extensionPath) {
 
 const PANEL_TYPE = 'nodeviz.panel';
 const STARTUP_DELAY_MS = 500;
+// A new NodeViz terminal: wait for its shell to be ready (and for the Python
+// extension to activate a project .venv in it) before typing the first line.
+const SHELL_READY_TIMEOUT_MS = 4000;
+const SHELL_SETTLE_MS = 400;
+
+/** The kind of shell VS Code opens terminals with: 'posix', 'powershell' or 'cmd'. */
+function terminalShell() {
+  return dbtrun.shellKind(vscode.env && vscode.env.shell);
+}
+
+/**
+ * Resolves when a new terminal's shell is ready for input: when VS Code reports
+ * shell integration for it, plus a short pause, or after a few seconds at most.
+ * Without that API (VS Code before 1.93) it resolves at once, as before.
+ */
+function whenShellReady(term) {
+  const onIntegration = vscode.window.onDidChangeTerminalShellIntegration;
+  if (typeof onIntegration !== 'function') return Promise.resolve();
+  if (term.shellIntegration) return new Promise((r) => setTimeout(r, SHELL_SETTLE_MS));
+  return new Promise((resolve) => {
+    let done = false;
+    let sub = null;
+    const finish = (pause) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (sub) sub.dispose();
+      setTimeout(resolve, pause);
+    };
+    const timer = setTimeout(() => finish(0), SHELL_READY_TIMEOUT_MS);
+    sub = onIntegration((e) => {
+      if (e && e.terminal === term) finish(SHELL_SETTLE_MS);
+    });
+  });
+}
 const FOLDER_RE = /^[\w-]+(\/[\w-]+)*$/;
 
 // ------------------------------------------------------------ settings
@@ -100,6 +135,8 @@ class Controller {
     this.integrationResults = new Map(); // "<id>/result" -> last result, replayed to a canvas that opens later
     this.dbtTerminal = null; // the "NodeViz" terminal dbt commands are typed into
     this.dbtTerminalRoot = null; // the folder that terminal is in
+    this.dbtTerminalReady = null; // resolves when that terminal's shell takes input
+    this.dbtQueue = null; // dbt lines waiting to be typed, in click order
   }
 
   // ------------------------------------------------------------ project
@@ -559,37 +596,57 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     const node = id ? m.nodes.get(id) : null;
     if (id && !node) return;
     const config = settings();
+    const shell = terminalShell();
     const plan = dbtrun.planDbt({
       command,
       node: node && { id: node.id, name: node.name, kind: node.kind },
       executable: config.get('dbt.executable'),
       target: config.get('dbt.target'),
+      shell,
     });
     if (!plan.ok) {
       vscode.window.showWarningMessage(`NodeViz: ${plan.message}`);
       return;
     }
     if (vscode.workspace.saveAll) await vscode.workspace.saveAll(false);
-    const term = this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'));
-    term.show(true);
-    term.sendText(plan.line);
+    // One line at a time, in click order, even while a new terminal is still starting.
+    const send = async () => {
+      const term = await this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'), shell);
+      term.show(true);
+      term.sendText(plan.line);
+    };
+    this.dbtQueue = (this.dbtQueue || Promise.resolve()).then(send, send);
+    return this.dbtQueue;
   }
 
-  /** The "NodeViz" terminal in the project folder, made (and given the env file) once. */
-  dbtTerminalFor(root, envFile) {
+  /**
+   * The "NodeViz" terminal in the project folder, made (and given the env file)
+   * once. A new terminal is shown at once, but nothing is typed until its shell
+   * is ready, so a project .venv the Python extension activates comes first.
+   */
+  async dbtTerminalFor(root, envFile, shell = 'posix') {
     let term = this.dbtTerminal;
     if (term && term.exitStatus === undefined) {
+      await this.dbtTerminalReady;
       if (this.dbtTerminalRoot !== root) {
-        term.sendText(`cd ${dbtrun.shellWord(root)}`);
+        term.sendText(dbtrun.cdLine(root, shell));
         this.dbtTerminalRoot = root;
       }
       return term;
     }
     term = vscode.window.createTerminal({ name: 'NodeViz', cwd: root });
-    const env = dbtrun.envFileLine(envFile);
-    if (env) term.sendText(env);
     this.dbtTerminal = term;
     this.dbtTerminalRoot = root;
+    this.dbtTerminalReady = whenShellReady(term);
+    term.show(true);
+    await this.dbtTerminalReady;
+    const env = dbtrun.envFileLine(envFile, shell);
+    if (env) term.sendText(env);
+    else if (String(envFile || '').trim() && !dbtrun.envFileSupported(shell)) {
+      vscode.window.showWarningMessage(
+        'NodeViz: nodeviz.dbt.envFile is not loaded in a cmd terminal. Use PowerShell or another shell as the default terminal, or set the variables yourself.'
+      );
+    }
     return term;
   }
 
