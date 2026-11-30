@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (preview)
 
 **Focus on one lineage** (thanks to [@SudoCerb](https://github.com/SudoCerb), #1)
 
