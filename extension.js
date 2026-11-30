@@ -31,6 +31,41 @@ function integrationUis(extensionPath) {
 
 const PANEL_TYPE = 'nodeviz.panel';
 const STARTUP_DELAY_MS = 500;
+// A new NodeViz terminal: wait for its shell to be ready (and for the Python
+// extension to activate a project .venv in it) before typing the first line.
+const SHELL_READY_TIMEOUT_MS = 4000;
+const SHELL_SETTLE_MS = 400;
+
+/** The kind of shell VS Code opens terminals with: 'posix', 'powershell' or 'cmd'. */
+function terminalShell() {
+  return dbtrun.shellKind(vscode.env && vscode.env.shell);
+}
+
+/**
+ * Resolves when a new terminal's shell is ready for input: when VS Code reports
+ * shell integration for it, plus a short pause, or after a few seconds at most.
+ * Without that API (VS Code before 1.93) it resolves at once, as before.
+ */
+function whenShellReady(term) {
+  const onIntegration = vscode.window.onDidChangeTerminalShellIntegration;
+  if (typeof onIntegration !== 'function') return Promise.resolve();
+  if (term.shellIntegration) return new Promise((r) => setTimeout(r, SHELL_SETTLE_MS));
+  return new Promise((resolve) => {
+    let done = false;
+    let sub = null;
+    const finish = (pause) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (sub) sub.dispose();
+      setTimeout(resolve, pause);
+    };
+    const timer = setTimeout(() => finish(0), SHELL_READY_TIMEOUT_MS);
+    sub = onIntegration((e) => {
+      if (e && e.terminal === term) finish(SHELL_SETTLE_MS);
+    });
+  });
+}
 const FOLDER_RE = /^[\w-]+(\/[\w-]+)*$/;
 
 // ------------------------------------------------------------ settings
@@ -100,6 +135,8 @@ class Controller {
     this.integrationResults = new Map(); // "<id>/result" -> last result, replayed to a canvas that opens later
     this.dbtTerminal = null; // the "NodeViz" terminal dbt commands are typed into
     this.dbtTerminalRoot = null; // the folder that terminal is in
+    this.dbtTerminalReady = null; // resolves when that terminal's shell takes input
+    this.dbtQueue = null; // dbt lines waiting to be typed, in click order
   }
 
   // ------------------------------------------------------------ project
@@ -183,7 +220,9 @@ class Controller {
 
   attach(webview, kind, panel) {
     const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
-    webview.options = { enableScripts: true, localResourceRoots: [media] };
+    const layoutRoot = vscode.Uri.joinPath(this.context.extensionUri, 'src');
+    webview.options = { enableScripts: true, localResourceRoots: [media, layoutRoot] };
+    const layoutJs = webview.asWebviewUri(vscode.Uri.joinPath(layoutRoot, 'layout.js'));
     const nonce = crypto.randomBytes(16).toString('base64');
     const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.css'));
     const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'main.js'));
@@ -203,6 +242,7 @@ class Controller {
 </head>
 <body data-surface="${kind}">
 <div id="app"></div>
+<script nonce="${nonce}" src="${layoutJs}"></script>
 ${uiJs}<script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;
@@ -244,6 +284,11 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     };
     const handle = this.attach(panel.webview, 'panel', panel);
     this.panel = panel;
+    if (typeof panel.onDidChangeViewState === 'function') {
+      panel.onDidChangeViewState((e) => {
+        if (e && e.webviewPanel && e.webviewPanel.active) this.recheckMissingIntegrations();
+      });
+    }
     panel.onDidDispose(() => {
       handle.dispose();
       this.panel = null;
@@ -286,6 +331,23 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     } catch (e) {
       this.integrations = null;
       console.error(`NodeViz: integrations are off (${e.message})`);
+    }
+  }
+
+  /**
+   * A tool installed while VS Code is open (e.g. `uv tool install` for DAGtracer)
+   * is picked up when the user comes back to the canvas or the window, without a
+   * reload. Only missing tools are checked, at most every few seconds. Never throws.
+   */
+  async recheckMissingIntegrations() {
+    if (!this.integrations) return;
+    try {
+      const ready = await this.integrations.recheckMissing();
+      if (!ready.length || typeof vscode.window.setStatusBarMessage !== 'function') return;
+      const titles = this.integrations.status().filter((s) => ready.includes(s.id)).map((s) => s.title);
+      vscode.window.setStatusBarMessage(`NodeViz: ${titles.join(', ')} is ready`, 5000);
+    } catch {
+      /* the canvas carries on without it */
     }
   }
 
@@ -534,37 +596,57 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     const node = id ? m.nodes.get(id) : null;
     if (id && !node) return;
     const config = settings();
+    const shell = terminalShell();
     const plan = dbtrun.planDbt({
       command,
       node: node && { id: node.id, name: node.name, kind: node.kind },
       executable: config.get('dbt.executable'),
       target: config.get('dbt.target'),
+      shell,
     });
     if (!plan.ok) {
       vscode.window.showWarningMessage(`NodeViz: ${plan.message}`);
       return;
     }
     if (vscode.workspace.saveAll) await vscode.workspace.saveAll(false);
-    const term = this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'));
-    term.show(true);
-    term.sendText(plan.line);
+    // One line at a time, in click order, even while a new terminal is still starting.
+    const send = async () => {
+      const term = await this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'), shell);
+      term.show(true);
+      term.sendText(plan.line);
+    };
+    this.dbtQueue = (this.dbtQueue || Promise.resolve()).then(send, send);
+    return this.dbtQueue;
   }
 
-  /** The "NodeViz" terminal in the project folder, made (and given the env file) once. */
-  dbtTerminalFor(root, envFile) {
+  /**
+   * The "NodeViz" terminal in the project folder, made (and given the env file)
+   * once. A new terminal is shown at once, but nothing is typed until its shell
+   * is ready, so a project .venv the Python extension activates comes first.
+   */
+  async dbtTerminalFor(root, envFile, shell = 'posix') {
     let term = this.dbtTerminal;
     if (term && term.exitStatus === undefined) {
+      await this.dbtTerminalReady;
       if (this.dbtTerminalRoot !== root) {
-        term.sendText(`cd ${dbtrun.shellWord(root)}`);
+        term.sendText(dbtrun.cdLine(root, shell));
         this.dbtTerminalRoot = root;
       }
       return term;
     }
     term = vscode.window.createTerminal({ name: 'NodeViz', cwd: root });
-    const env = dbtrun.envFileLine(envFile);
-    if (env) term.sendText(env);
     this.dbtTerminal = term;
     this.dbtTerminalRoot = root;
+    this.dbtTerminalReady = whenShellReady(term);
+    term.show(true);
+    await this.dbtTerminalReady;
+    const env = dbtrun.envFileLine(envFile, shell);
+    if (env) term.sendText(env);
+    else if (String(envFile || '').trim() && !dbtrun.envFileSupported(shell)) {
+      vscode.window.showWarningMessage(
+        'NodeViz: nodeviz.dbt.envFile is not loaded in a cmd terminal. Use PowerShell or another shell as the default terminal, or set the variables yourself.'
+      );
+    }
     return term;
   }
 
@@ -886,6 +968,12 @@ function activate(context) {
     vscode.window.onDidCloseTerminal
       ? vscode.window.onDidCloseTerminal((t) => {
           if (t === ctl.dbtTerminal) ctl.dbtTerminal = null;
+        })
+      : { dispose() {} },
+    // Back in VS Code after installing a tool in another terminal: look for it again.
+    vscode.window.onDidChangeWindowState
+      ? vscode.window.onDidChangeWindowState((s) => {
+          if (started && s && s.focused) ctl.recheckMissingIntegrations();
         })
       : { dispose() {} },
     vscode.window.onDidChangeActiveTextEditor(() => ctl.postActiveFile()),

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+**Focus on one lineage** (thanks to [@SudoCerb](https://github.com/SudoCerb), #1)
+
+- **Hide unrelated models.** Show only the selected model and its lineage. Search can still select hidden models.
+- **Upstream and downstream depth.** Set each direction independently: `0` excludes it, `1` includes direct neighbors, and an empty field includes all levels. Depth limits also apply to highlighting.
+- **Rearrange on update.** Off by default. When on, it arranges only the visible models and connections when the selection, depth, graph, or flow direction changes; most useful together with *Hide unrelated*, which then shows a small, tidy graph of just that lineage. Turn it off to see your saved positions again.
+- Fit-to-view and the minimap follow the visible graph. The canvas remembers filter, depth, and rearrangement preferences.
+- Column tracing temporarily pauses lineage filtering and automatic rearrangement so the complete trace remains visible.
+- Fixed invisible connections in straight horizontal or vertical layouts.
+
+**Easier DAGtracer setup**
+
+- **DAGtracer is found where uv and pipx install it.** When `dgt` is not on VS Code's `PATH` (common right after `uv tool install` or `pipx install`), NodeViz also looks in `~/.local/bin`, and in `UV_TOOL_BIN_DIR`, `PIPX_BIN_DIR` or `XDG_BIN_HOME` when they are set. *Trace column…* then shows up without setting a path. A path you set in `nodeviz.integrations.dagtracer.executable` is still the only one used. *Check Integrations* names the folders it looked in and the install command.
+- **Install DAGtracer without reloading.** When `dgt` is missing, NodeViz looks for it again when you come back to the canvas tab or to the VS Code window (at most every 10 seconds, and only while it is missing). Install it in a terminal, click back on the canvas, and *Trace column…* is there; the status bar says *NodeViz: DAGtracer is ready*.
+- README: what each optional tool adds (dbt for the dbt commands, DAGtracer for *Trace column…*) and how to install DAGtracer.
+
+**dbt commands on Windows**
+
+- **PowerShell and cmd get lines they can run.** NodeViz writes the dbt line for the shell your terminals use. A Windows path in `nodeviz.dbt.executable` (such as `C:\…\.venv\Scripts\dbt.exe`) now runs in PowerShell instead of failing with *Unexpected token*; a path with spaces runs as `& 'C:\…\dbt.exe' build`. `nodeviz.dbt.envFile` is loaded in PowerShell too. In cmd it is not loaded, and NodeViz says so. Linux, macOS, WSL and Git Bash get the same lines as before.
+- **The first command no longer comes before the venv.** A new *NodeViz* terminal waits until its shell is ready (VS Code 1.93 or newer, at most 4 seconds) before typing, so a `.venv` that the Python extension activates is there first. This fixes *dbt is not recognized* on the first click. Quick clicks are typed in the order you made them.
+- README: setting up dbt and DAGtracer on Windows, and what to do about *dbt is not recognized*.
+
 ## 0.3.1 (preview)
 
 - **Settings are now `nodeviz.*`** (were `dbtFlow.*`), and the layout file is `.nodeviz.json` (was `.dbtflow.json`). Old settings still work when the new one is not set, and NodeViz says so once. The old layout file is read and moved to `.nodeviz.json` the first time you change something on the canvas. Command ids are `nodeviz.*` too; update any keyboard shortcuts you made for them.

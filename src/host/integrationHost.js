@@ -48,6 +48,8 @@ class IntegrationHost {
     this.services = services;
     this.run = services.run || runTool;
     this.entries = new Map(); // id -> { id, title, mod, state, reason, version, handlers, log, busy }
+    this.lastMissingCheck = 0; // when recheckMissing() last ran (ms)
+    this.missingCheck = null; // the recheckMissing() in progress, if any
   }
 
   /** Loads integrations by folder name from src/integrations. A broken module is recorded, not thrown. */
@@ -142,6 +144,28 @@ class IntegrationHost {
 
   async recheck() {
     return this.start();
+  }
+
+  /**
+   * Checks again only the integrations whose tool is missing, so a tool installed
+   * while VS Code is open is found without a reload. Cheap and quiet: at most once
+   * per minIntervalMs, nothing to do once every tool is found, and never two at a time.
+   * Resolves the ids that became ready (announced to the canvas); never rejects.
+   */
+  async recheckMissing({ minIntervalMs = 10_000, now = Date.now() } = {}) {
+    if (this.missingCheck) return [];
+    const ids = [...this.entries.values()].filter((e) => e.state === STATE.MISSING).map((e) => e.id);
+    if (!ids.length || now - (this.lastMissingCheck || 0) < minIntervalMs) return [];
+    this.lastMissingCheck = now;
+    this.missingCheck = Promise.all(ids.map((id) => this.check(id).catch(() => {})));
+    try {
+      await this.missingCheck;
+    } finally {
+      this.missingCheck = null;
+    }
+    const ready = ids.filter((id) => this.isReady(id));
+    if (ready.length) this.announce();
+    return ready;
   }
 
   /**

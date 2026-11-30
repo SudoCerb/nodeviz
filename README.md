@@ -26,6 +26,8 @@ Click any box to light up everything it depends on and everything that depends o
 
 ![Clicking boxes highlights their lineage](images/lineage.gif)
 
+Select a model, then enable **Hide unrelated** to show only its lineage. Set **Upstream** and **Downstream** independently: `1` shows direct neighbours, `2` includes the next level, and `0` excludes that direction. Leave a depth field empty for all levels. These limits also apply to highlighting. Search still finds hidden models; press Enter to focus a new selection. Clear the selection with Esc to show the full graph. Turn on **Rearrange on update** (off by default) to lay out only the visible models and fit them to the canvas whenever the selection, depth, graph or flow direction changes; together with **Hide unrelated** this gives a compact view of just that lineage. Turn it off to see your saved layout again. Filtering and automatic rearrangement do not change model files or the saved layout.
+
 ## Sketch a model, get the file
 
 Right-click the canvas to add a box, drag from one box to another to connect them, and choose **Create file**. NodeViz writes the `.sql` file with one import CTE per upstream model, ready for you to fill in.
@@ -50,7 +52,7 @@ Right-click a box, choose **Trace column…** and pick a column. NodeViz shows w
 
 ![Tracing where the region column stops](images/trace.gif)
 
-Column tracing uses [DAGtracer](#column-tracing-with-dagtracer) (`dgt`), an optional companion tool.
+Column tracing uses [DAGtracer](https://github.com/alexD1990/DAGtracer) (`dgt`), an optional companion tool. Install it with `uv tool install git+https://github.com/alexD1990/DAGtracer`, then run **▶ → docs generate** once.
 
 ## And the things you would expect
 
@@ -69,7 +71,19 @@ Column tracing uses [DAGtracer](#column-tracing-with-dagtracer) (`dgt`), an opti
 
 - **VS Code 1.85 or newer.**
 - **A dbt project**: a folder with a `dbt_project.yml`. To *see* the canvas, that is all. NodeViz draws it from your `ref()` and `source()` calls, so you do not need dbt installed, a database connection or a `target/` folder.
-- **To run dbt from the canvas** (optional): dbt-core with the adapter for your warehouse (for example `pip install dbt-databricks`), installed where VS Code runs your workspace. On WSL, Dev Containers or Remote SSH, that means inside that environment.
+
+Everything else is optional. Each tool adds features, and NodeViz works without it:
+
+| Installed | What you get |
+| --- | --- |
+| NodeViz only | The canvas, lineage, sketching models into `.sql` files, ref edits, renames, undo |
+| + dbt-core and your adapter | The dbt commands: **▶** and **dbt build / run / test** on a box |
+| + [DAGtracer](https://github.com/alexD1990/DAGtracer) | **Trace column…** (needs a built project: `dbt build` and `dbt docs generate`) |
+
+Install them where VS Code runs your workspace. On WSL, Dev Containers or Remote SSH, that means inside that environment.
+
+- **dbt:** dbt-core with the adapter for your warehouse, for example `pip install dbt-core dbt-databricks`. See [step 4](#4-tell-nodeviz-how-to-run-dbt-optional).
+- **DAGtracer:** `uv tool install git+https://github.com/alexD1990/DAGtracer` (or `pipx install git+https://github.com/alexD1990/DAGtracer`). NodeViz finds `dgt` in `~/.local/bin` even when that folder is not on VS Code's `PATH`, and notices it when you come back to the canvas, so there is no need to reload.
 
 ### 1. Install NodeViz
 
@@ -129,6 +143,29 @@ The adapter package installs dbt-core with it. Then point NodeViz at that `dbt` 
 which dbt                          # which dbt this terminal finds
 source ~/.venvs/dbt/bin/activate   # use the venv in this terminal
 ```
+
+#### On Windows
+
+NodeViz works in VS Code on Windows with the default PowerShell terminal. The steps are the same; only the commands differ. In PowerShell, in your project folder:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install dbt-core dbt-duckdb   # or your adapter
+.venv\Scripts\dbt --version
+```
+
+With the Python extension and `.venv` as the selected interpreter, every new terminal activates `.venv`, including the NodeViz one: NodeViz waits for that before typing, so plain `dbt` works and no setting is needed. Otherwise set `nodeviz.dbt.executable` to the full path, `C:\Users\you\my-project\.venv\Scripts\dbt.exe`. In the Settings editor, type it as is. In `settings.json`, double every backslash: `"C:\\Users\\you\\my-project\\.venv\\Scripts\\dbt.exe"`.
+
+For **Trace column…**, install DAGtracer with uv (Git must be installed too):
+
+```powershell
+python -m pip install uv
+python -m uv tool install git+https://github.com/alexD1990/DAGtracer
+```
+
+uv puts `dgt.exe` in `%USERPROFILE%\.local\bin`. NodeViz looks there itself, so click back on the canvas and *Trace column…* appears.
+
+`nodeviz.dbt.envFile` works in PowerShell (same `KEY=VALUE` and `export` lines). In a **cmd** terminal it is not loaded; NodeViz says so. On WSL, follow the Linux steps above inside WSL.
 
 #### NodeViz settings
 
@@ -193,11 +230,12 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 | --- | --- |
 | No canvas | Open the folder that holds `dbt_project.yml` (or a parent), then **NodeViz: Open Canvas** |
 | ▶ runs the wrong dbt, or `command not found` | Set `nodeviz.dbt.executable` to the full path, in `.vscode/settings.json` of the opened folder |
+| Windows: `dbt is not recognized` | dbt is in a `.venv` that is not active in the NodeViz terminal. Pick `.venv` as the Python interpreter, or set `nodeviz.dbt.executable` to `…\.venv\Scripts\dbt.exe`. Then close the **NodeViz** terminal |
 | dbt works in the NodeViz terminal but fails in yours (an `ImportError`, or another version) | Your terminal finds another `dbt`. Run `which dbt`, then `source ~/.venvs/dbt/bin/activate` |
 | `Env var required but not provided` | Set `nodeviz.dbt.envFile`, then close the **NodeViz** terminal so it reloads the file |
 | `unable to infer all dependencies` | A stale parse cache: **▶ → clean**, then **▶ → deps** if you use packages, and run again |
 | A connection points the wrong way | **Ctrl+Z** on the canvas, then drag from the model you read from to the model you are building (the arrow points at the reader) |
-| No *Trace column…* in the menu | Install DAGtracer (`dgt`), run **▶ → docs generate**, and check **NodeViz: Check Integrations** |
+| No *Trace column…* in the menu | Install DAGtracer (`uv tool install git+https://github.com/alexD1990/DAGtracer`), then click back on the canvas: NodeViz looks for it again. Still missing? **NodeViz: Check Integrations** lists where it looked. Installed somewhere else? Set `nodeviz.integrations.dagtracer.executable` to the full path |
 | Settings in `.vscode/settings.json` seem ignored | VS Code only reads `.vscode/` in the folder you opened. Opened a repo with the project in `dbt/`? Put the settings in the repo's `.vscode/`, not in `dbt/.vscode/` |
 | `docs generate` on Databricks prints `RuntimeWarning`s about `table_owner` or `comment` | Harmless warnings from dbt's table library. Add `PYTHONWARNINGS=ignore::RuntimeWarning` to your env file to hide them |
 
@@ -233,9 +271,9 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 | `nodeviz.addToModelsYml` | `true` | On *Create file*, add `- name: <model>` with an empty `description` to the folder's models `.yml` (for example `_marts__models.yml`). Only when the folder has exactly one `.yml` with a `models:` list; undo removes it again. |
 | `nodeviz.dbt.executable` | `dbt` | The dbt command, or its full path. |
 | `nodeviz.dbt.target` | empty | Added as `--target` to every dbt command. Empty uses the profile's default. |
-| `nodeviz.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal. |
+| `nodeviz.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal (bash, zsh, PowerShell; not cmd). |
 | `nodeviz.integrations.dagtracer.enabled` | `true` | Offer column tracing when `dgt` is installed. |
-| `nodeviz.integrations.dagtracer.executable` | `dgt` | The `dgt` command, or its full path. |
+| `nodeviz.integrations.dagtracer.executable` | `dgt` | The `dgt` command, or its full path. With the default, NodeViz also looks in `~/.local/bin` (where `uv tool install` and `pipx` put it). |
 | `nodeviz.integrations.dagtracer.timeoutSeconds` | `120` | Stop a trace that takes longer than this. |
 
 </details>
@@ -292,6 +330,8 @@ npm test      # model, extension, dbt and integration tests (node --test)
 `src/` holds the logic (parsing, layout, SQL edits, undo, dbt commands) with no VS Code imports, so it is tested directly. `extension.js` wires it to VS Code, and `media/` is the canvas. Optional tools such as DAGtracer plug in under `src/integrations/`.
 
 The pictures in this README are recorded from the real canvas with `node scripts/readme-media/record.js` (needs Playwright with Chromium, and ffmpeg).
+
+Contributions are welcome: new work goes to the `dev` branch. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to run it, the branches, tests and what NodeViz promises its users.
 
 ---
 

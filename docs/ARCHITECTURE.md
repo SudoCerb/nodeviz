@@ -109,6 +109,12 @@ Each integration is in one state, shown by *NodeViz: Check Integrations*:
 The host posts `{ type: 'integrations', list }` to the canvas whenever states change,
 so the canvas can show or hide actions.
 
+All integrations are checked when NodeViz starts and when their settings change.
+`recheckMissing()` checks again only those in state `missing`, so a tool installed while
+VS Code is open is found without a reload. The extension calls it when the canvas tab
+becomes active and when the VS Code window gets focus; the host runs it at most every
+10 seconds and never twice at once.
+
 ## Messages
 
 Canvas messages with a `/` in the type (`dagtracer/trace`) go to the host; everything
