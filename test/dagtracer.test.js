@@ -229,8 +229,59 @@ test('dagtracer: missing dgt leaves the integration missing with a helpful reaso
   const { host, posted } = await hostWith(fakeDgt({ missing: true }));
   assert.equal(host.status()[0].state, STATE.MISSING);
   assert.match(host.status()[0].reason, /nodeviz\.integrations\.dagtracer\.executable/);
+  assert.match(host.status()[0].reason, /uv tool install git\+https:\/\/github\.com\/alexD1990\/DAGtracer/);
   await host.handle({ type: 'dagtracer/trace', starts: ['mart'], column: 'region', direction: 'up' });
   assert.match(lastError(posted).message, /not available/);
+});
+
+test('util: where uv and pipx put dgt, overrides first, no duplicates', () => {
+  const { toolBinDirs, exeName } = require('../src/integrations/dagtracer/util');
+  const home = path.join(path.sep, 'home', 'me');
+  const local = path.join(home, '.local', 'bin');
+  assert.deepEqual(toolBinDirs({ env: {}, home }), [local]);
+  assert.deepEqual(
+    toolBinDirs({ env: { UV_TOOL_BIN_DIR: '/uv/bin', PIPX_BIN_DIR: ' /pipx/bin ', XDG_BIN_HOME: local }, home }),
+    ['/uv/bin', '/pipx/bin', local]
+  );
+  assert.deepEqual(toolBinDirs({ env: { UV_TOOL_BIN_DIR: '' }, home: '' }), []);
+  assert.equal(exeName('win32'), 'dgt.exe');
+  assert.equal(exeName('linux'), 'dgt');
+});
+
+test('dagtracer: dgt that is not on PATH is found where uv/pipx installed it', async () => {
+  const { exeName } = require('../src/integrations/dagtracer/util');
+  const bin = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nodeviz-bin-'));
+  const installed = path.join(bin, exeName(process.platform));
+  fs.writeFileSync(installed, '');
+  const saved = process.env.UV_TOOL_BIN_DIR;
+  process.env.UV_TOOL_BIN_DIR = bin;
+  try {
+    const inner = fakeDgt();
+    const calls = [];
+    // Plain "dgt" is not on PATH; only the full path in the install folder runs.
+    const run = async (cmd, args, opts) => {
+      calls.push(cmd);
+      if (cmd !== installed) return { ok: false, code: null, stdout: '', stderr: `spawn ${cmd} ENOENT`, durationMs: 1, error: 'not_found' };
+      return inner.run(cmd, args, opts);
+    };
+    const { host, posted } = await hostWith({ run });
+    assert.equal(host.status()[0].state, STATE.READY);
+    assert.deepEqual(calls.slice(0, 2), ['dgt', installed]);
+    await host.handle({ type: 'dagtracer/trace', starts: ['mart'], column: 'region', direction: 'up' });
+    assert.equal(calls.at(-1), installed, 'traces use the dgt that was found');
+    assert.ok(posted.some((m) => m.type === 'dagtracer/result'));
+  } finally {
+    if (saved === undefined) delete process.env.UV_TOOL_BIN_DIR;
+    else process.env.UV_TOOL_BIN_DIR = saved;
+  }
+});
+
+test('dagtracer: a dgt path set by the user is the only one tried', async () => {
+  const dgt = fakeDgt({ missing: true });
+  const { host } = await hostWith(dgt, { executable: '/venv/bin/dgt' });
+  assert.equal(host.status()[0].state, STATE.MISSING);
+  assert.deepEqual(dgt.calls.map((c) => c.cmd), ['/venv/bin/dgt']);
+  assert.doesNotMatch(host.status()[0].reason, /on PATH or in/);
 });
 
 test('dagtracer: the configured executable and project dir are used', async () => {

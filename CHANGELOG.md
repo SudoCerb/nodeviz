@@ -9,6 +9,8 @@
 - Column tracing temporarily pauses lineage filtering and automatic rearrangement so the complete trace remains visible.
 - Fixed invisible connections in straight horizontal or vertical layouts.
 - Removed a machine-specific project path from the F5 development configuration.
+- **DAGtracer is found where uv and pipx install it.** When `dgt` is not on VS Code's `PATH` (common right after `uv tool install` or `pipx install`), NodeViz also looks in `~/.local/bin`, and in `UV_TOOL_BIN_DIR`, `PIPX_BIN_DIR` or `XDG_BIN_HOME` when they are set. *Trace column…* then shows up without setting a path. A path you set in `nodeviz.integrations.dagtracer.executable` is still the only one used. *Check Integrations* names the folders it looked in and the install command.
+- README: what each optional tool adds (dbt for the dbt commands, DAGtracer for *Trace column…*) and how to install DAGtracer.
 
 ## 0.3.1 (preview)
 
