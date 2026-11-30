@@ -247,6 +247,11 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     };
     const handle = this.attach(panel.webview, 'panel', panel);
     this.panel = panel;
+    if (typeof panel.onDidChangeViewState === 'function') {
+      panel.onDidChangeViewState((e) => {
+        if (e && e.webviewPanel && e.webviewPanel.active) this.recheckMissingIntegrations();
+      });
+    }
     panel.onDidDispose(() => {
       handle.dispose();
       this.panel = null;
@@ -289,6 +294,23 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     } catch (e) {
       this.integrations = null;
       console.error(`NodeViz: integrations are off (${e.message})`);
+    }
+  }
+
+  /**
+   * A tool installed while VS Code is open (e.g. `uv tool install` for DAGtracer)
+   * is picked up when the user comes back to the canvas or the window, without a
+   * reload. Only missing tools are checked, at most every few seconds. Never throws.
+   */
+  async recheckMissingIntegrations() {
+    if (!this.integrations) return;
+    try {
+      const ready = await this.integrations.recheckMissing();
+      if (!ready.length || typeof vscode.window.setStatusBarMessage !== 'function') return;
+      const titles = this.integrations.status().filter((s) => ready.includes(s.id)).map((s) => s.title);
+      vscode.window.setStatusBarMessage(`NodeViz: ${titles.join(', ')} is ready`, 5000);
+    } catch {
+      /* the canvas carries on without it */
     }
   }
 
@@ -889,6 +911,12 @@ function activate(context) {
     vscode.window.onDidCloseTerminal
       ? vscode.window.onDidCloseTerminal((t) => {
           if (t === ctl.dbtTerminal) ctl.dbtTerminal = null;
+        })
+      : { dispose() {} },
+    // Back in VS Code after installing a tool in another terminal: look for it again.
+    vscode.window.onDidChangeWindowState
+      ? vscode.window.onDidChangeWindowState((s) => {
+          if (started && s && s.focused) ctl.recheckMissingIntegrations();
         })
       : { dispose() {} },
     vscode.window.onDidChangeActiveTextEditor(() => ctl.postActiveFile()),

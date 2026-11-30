@@ -83,7 +83,7 @@ Everything else is optional. Each tool adds features, and NodeViz works without 
 Install them where VS Code runs your workspace. On WSL, Dev Containers or Remote SSH, that means inside that environment.
 
 - **dbt:** dbt-core with the adapter for your warehouse, for example `pip install dbt-core dbt-databricks`. See [step 4](#4-tell-nodeviz-how-to-run-dbt-optional).
-- **DAGtracer:** `uv tool install git+https://github.com/alexD1990/DAGtracer` (or `pipx install git+https://github.com/alexD1990/DAGtracer`). NodeViz finds `dgt` in `~/.local/bin` even when that folder is not on VS Code's `PATH`.
+- **DAGtracer:** `uv tool install git+https://github.com/alexD1990/DAGtracer` (or `pipx install git+https://github.com/alexD1990/DAGtracer`). NodeViz finds `dgt` in `~/.local/bin` even when that folder is not on VS Code's `PATH`, and notices it when you come back to the canvas, so there is no need to reload.
 
 ### 1. Install NodeViz
 
@@ -211,7 +211,7 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 | `Env var required but not provided` | Set `nodeviz.dbt.envFile`, then close the **NodeViz** terminal so it reloads the file |
 | `unable to infer all dependencies` | A stale parse cache: **▶ → clean**, then **▶ → deps** if you use packages, and run again |
 | A connection points the wrong way | **Ctrl+Z** on the canvas, then drag from the model you read from to the model you are building (the arrow points at the reader) |
-| No *Trace column…* in the menu | Install DAGtracer (`uv tool install git+https://github.com/alexD1990/DAGtracer`), run **▶ → docs generate**, and check **NodeViz: Check Integrations**, which lists where it looked. Installed somewhere else? Set `nodeviz.integrations.dagtracer.executable` to the full path |
+| No *Trace column…* in the menu | Install DAGtracer (`uv tool install git+https://github.com/alexD1990/DAGtracer`), then click back on the canvas: NodeViz looks for it again. Still missing? **NodeViz: Check Integrations** lists where it looked. Installed somewhere else? Set `nodeviz.integrations.dagtracer.executable` to the full path |
 | Settings in `.vscode/settings.json` seem ignored | VS Code only reads `.vscode/` in the folder you opened. Opened a repo with the project in `dbt/`? Put the settings in the repo's `.vscode/`, not in `dbt/.vscode/` |
 | `docs generate` on Databricks prints `RuntimeWarning`s about `table_owner` or `comment` | Harmless warnings from dbt's table library. Add `PYTHONWARNINGS=ignore::RuntimeWarning` to your env file to hide them |
 
