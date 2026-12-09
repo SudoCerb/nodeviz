@@ -228,9 +228,60 @@ test('dagtracer: detects dgt and its version', async () => {
 test('dagtracer: missing dgt leaves the integration missing with a helpful reason', async () => {
   const { host, posted } = await hostWith(fakeDgt({ missing: true }));
   assert.equal(host.status()[0].state, STATE.MISSING);
-  assert.match(host.status()[0].reason, /dbtFlow\.integrations\.dagtracer\.executable/);
+  assert.match(host.status()[0].reason, /nodeviz\.integrations\.dagtracer\.executable/);
+  assert.match(host.status()[0].reason, /uv tool install git\+https:\/\/github\.com\/alexD1990\/DAGtracer/);
   await host.handle({ type: 'dagtracer/trace', starts: ['mart'], column: 'region', direction: 'up' });
   assert.match(lastError(posted).message, /not available/);
+});
+
+test('util: where uv and pipx put dgt, overrides first, no duplicates', () => {
+  const { toolBinDirs, exeName } = require('../src/integrations/dagtracer/util');
+  const home = path.join(path.sep, 'home', 'me');
+  const local = path.join(home, '.local', 'bin');
+  assert.deepEqual(toolBinDirs({ env: {}, home }), [local]);
+  assert.deepEqual(
+    toolBinDirs({ env: { UV_TOOL_BIN_DIR: '/uv/bin', PIPX_BIN_DIR: ' /pipx/bin ', XDG_BIN_HOME: local }, home }),
+    ['/uv/bin', '/pipx/bin', local]
+  );
+  assert.deepEqual(toolBinDirs({ env: { UV_TOOL_BIN_DIR: '' }, home: '' }), []);
+  assert.equal(exeName('win32'), 'dgt.exe');
+  assert.equal(exeName('linux'), 'dgt');
+});
+
+test('dagtracer: dgt that is not on PATH is found where uv/pipx installed it', async () => {
+  const { exeName } = require('../src/integrations/dagtracer/util');
+  const bin = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nodeviz-bin-'));
+  const installed = path.join(bin, exeName(process.platform));
+  fs.writeFileSync(installed, '');
+  const saved = process.env.UV_TOOL_BIN_DIR;
+  process.env.UV_TOOL_BIN_DIR = bin;
+  try {
+    const inner = fakeDgt();
+    const calls = [];
+    // Plain "dgt" is not on PATH; only the full path in the install folder runs.
+    const run = async (cmd, args, opts) => {
+      calls.push(cmd);
+      if (cmd !== installed) return { ok: false, code: null, stdout: '', stderr: `spawn ${cmd} ENOENT`, durationMs: 1, error: 'not_found' };
+      return inner.run(cmd, args, opts);
+    };
+    const { host, posted } = await hostWith({ run });
+    assert.equal(host.status()[0].state, STATE.READY);
+    assert.deepEqual(calls.slice(0, 2), ['dgt', installed]);
+    await host.handle({ type: 'dagtracer/trace', starts: ['mart'], column: 'region', direction: 'up' });
+    assert.equal(calls.at(-1), installed, 'traces use the dgt that was found');
+    assert.ok(posted.some((m) => m.type === 'dagtracer/result'));
+  } finally {
+    if (saved === undefined) delete process.env.UV_TOOL_BIN_DIR;
+    else process.env.UV_TOOL_BIN_DIR = saved;
+  }
+});
+
+test('dagtracer: a dgt path set by the user is the only one tried', async () => {
+  const dgt = fakeDgt({ missing: true });
+  const { host } = await hostWith(dgt, { executable: '/venv/bin/dgt' });
+  assert.equal(host.status()[0].state, STATE.MISSING);
+  assert.deepEqual(dgt.calls.map((c) => c.cmd), ['/venv/bin/dgt']);
+  assert.doesNotMatch(host.status()[0].reason, /on PATH or in/);
 });
 
 test('dagtracer: the configured executable and project dir are used', async () => {
@@ -347,7 +398,7 @@ test('dagtracer: a column that is not in the box is reported as absent, not draw
 });
 
 test('dagtracer: without a column it offers the box columns from catalog.json', async () => {
-  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dbtflow-cat-'));
+  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nodeviz-cat-'));
   fs.mkdirSync(path.join(root, 'target'));
   fs.writeFileSync(path.join(root, 'target', 'catalog.json'), JSON.stringify({
     nodes: {
@@ -375,7 +426,7 @@ test('dagtracer: without a catalog it asks for the name; cancelling runs nothing
   const dgt = fakeDgt();
   let asked = 0;
   // An empty folder, so a real catalog.json on this machine cannot answer instead.
-  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dbtflow-nocat-'));
+  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nodeviz-nocat-'));
   const { host, posted } = await hostWith(dgt, {}, { projectRoot: () => root, ask: async () => (asked++, undefined) });
   const before = dgt.calls.length;
   await host.handle({ type: 'dagtracer/traceBox', id: 'prep2' });
@@ -403,7 +454,7 @@ test('dagtracer: a missing manifest or catalog gets a hint to build first', asyn
 
 test('catalog: columns for models, seeds and sources; null when there is no catalog', () => {
   const { columnsFor } = require('../src/integrations/dagtracer/catalog');
-  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dbtflow-cat-'));
+  const root = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nodeviz-cat-'));
   assert.equal(columnsFor(root, 'prep2'), null);
   fs.mkdirSync(path.join(root, 'target'));
   fs.writeFileSync(path.join(root, 'target', 'catalog.json'), JSON.stringify({

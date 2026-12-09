@@ -17,34 +17,53 @@
  *   dagtracer/error    { action, message }   (sent by the host or here)
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { fromRun, mergeTraces } = require('./contract');
 const { startArgFor, toCanvasTrace } = require('./idmap');
 const { columnsFor } = require('./catalog');
+const { toolBinDirs, exeName } = require('./util');
 
+const DEFAULT_EXE = 'dgt';
+const INSTALL_HINT = 'Install DAGtracer (uv tool install git+https://github.com/alexD1990/DAGtracer)';
 const MAX_STARTS = 50;
 const COLUMN_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 const VERSION_RE = /\bdgt\s+(\d+)\.(\d+)\.(\d+)/;
 const DIRECTIONS = new Set(['up', 'down', 'both']);
 const ARTIFACT_HINT = 'Run dbt build and dbt docs generate in the project first.';
 
+// The dgt that detect() found. With the default setting this may be a full path in
+// ~/.local/bin when "dgt" is not on VS Code's PATH. Every run uses it until the next check.
+let resolvedExe = null;
+
 module.exports = {
   id: 'dagtracer',
   title: 'DAGtracer',
 
   async detect(api) {
-    const exe = executable(api);
-    const r = await api.run(exe, ['--version'], { timeoutMs: 15_000 });
-    if (r.error === 'not_found') {
-      return {
-        ok: false,
-        state: 'missing',
-        reason: `"${exe}" was not found. Install dgt, or set dbtFlow.integrations.dagtracer.executable to its full path.`,
-      };
+    resolvedExe = null;
+    const configured = configuredExecutable(api);
+    const dirs = configured === DEFAULT_EXE ? installDirs() : [];
+    // With the default setting, also look where uv and pipx install tools: VS Code
+    // often starts without ~/.local/bin on PATH, so plain "dgt" is not found.
+    const tries = [configured, ...dirs.map((d) => path.join(d, exeName(process.platform))).filter(exists)];
+    for (const exe of tries) {
+      const r = await api.run(exe, ['--version'], { timeoutMs: 15_000 });
+      if (r.error === 'not_found') continue;
+      if (!r.ok) return { ok: false, state: 'failed', reason: firstLine(r.stderr) || `"${exe} --version" failed (${r.error || `exit ${r.code}`}).` };
+      const m = VERSION_RE.exec(`${r.stdout}\n${r.stderr}`);
+      if (!m) return { ok: false, state: 'incompatible', reason: `"${exe} --version" did not print a dgt version.` };
+      resolvedExe = exe;
+      if (exe !== configured) api.log(`Using ${exe} ("${configured}" is not on VS Code's PATH).`);
+      return { ok: true, version: `${m[1]}.${m[2]}.${m[3]}` };
     }
-    if (!r.ok) return { ok: false, state: 'failed', reason: firstLine(r.stderr) || `"${exe} --version" failed (${r.error || `exit ${r.code}`}).` };
-    const m = VERSION_RE.exec(`${r.stdout}\n${r.stderr}`);
-    if (!m) return { ok: false, state: 'incompatible', reason: `"${exe} --version" did not print a dgt version.` };
-    return { ok: true, version: `${m[1]}.${m[2]}.${m[3]}` };
+    const where = dirs.length ? ` on PATH or in ${dirs.join(', ')}` : '';
+    return {
+      ok: false,
+      state: 'missing',
+      reason: `"${configured}" was not found${where}. ${INSTALL_HINT}, or set nodeviz.integrations.dagtracer.executable to its full path.`,
+    };
   },
 
   activate(api) {
@@ -185,8 +204,32 @@ function logSummary(api, { request, trace, absent, skipped, errors }) {
   for (const line of lines) api.log(line);
 }
 
+/** The dgt to run: what detect() found, else the setting. */
 function executable(api) {
-  return String(api.setting('executable', 'dgt'));
+  return resolvedExe || configuredExecutable(api);
+}
+
+function configuredExecutable(api) {
+  return String(api.setting('executable', DEFAULT_EXE)).trim() || DEFAULT_EXE;
+}
+
+/** Where uv and pipx put dgt on this machine; [] if the home folder cannot be read. */
+function installDirs() {
+  let home = '';
+  try {
+    home = os.homedir();
+  } catch {
+    /* no home folder: only the env overrides count */
+  }
+  return toolBinDirs({ env: process.env, home });
+}
+
+function exists(file) {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function firstLine(text) {

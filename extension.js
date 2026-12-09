@@ -29,9 +29,97 @@ function integrationUis(extensionPath) {
   }
 }
 
-const PANEL_TYPE = 'dbtFlow.panel';
+const PANEL_TYPE = 'nodeviz.panel';
 const STARTUP_DELAY_MS = 500;
+// A new NodeViz terminal: wait for its shell to be ready (and for the Python
+// extension to activate a project .venv in it) before typing the first line.
+const SHELL_READY_TIMEOUT_MS = 4000;
+const SHELL_SETTLE_MS = 400;
+
+/** The kind of shell VS Code opens terminals with: 'posix', 'powershell' or 'cmd'. */
+function terminalShell() {
+  return dbtrun.shellKind(vscode.env && vscode.env.shell);
+}
+
+/**
+ * Resolves when a new terminal's shell is ready for input: when VS Code reports
+ * shell integration for it, plus a short pause, or after a few seconds at most.
+ * Without that API (VS Code before 1.93) it resolves at once, as before.
+ */
+function whenShellReady(term) {
+  const onIntegration = vscode.window.onDidChangeTerminalShellIntegration;
+  if (typeof onIntegration !== 'function') return Promise.resolve();
+  if (term.shellIntegration) return new Promise((r) => setTimeout(r, SHELL_SETTLE_MS));
+  return new Promise((resolve) => {
+    let done = false;
+    let sub = null;
+    const finish = (pause) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (sub) sub.dispose();
+      setTimeout(resolve, pause);
+    };
+    const timer = setTimeout(() => finish(0), SHELL_READY_TIMEOUT_MS);
+    sub = onIntegration((e) => {
+      if (e && e.terminal === term) finish(SHELL_SETTLE_MS);
+    });
+  });
+}
 const FOLDER_RE = /^[\w-]+(\/[\w-]+)*$/;
+
+// ------------------------------------------------------------ settings
+
+// Settings were called dbtFlow.* up to 0.3.0. Old values still count.
+const SECTION = 'nodeviz';
+const LEGACY_SECTION = 'dbtFlow';
+const SETTING_KEYS = [
+  'openOnStartup', 'projectPath', 'confirmFileEdits', 'openCreatedFile', 'addToModelsYml',
+  'dbt.executable', 'dbt.target', 'dbt.envFile',
+  'lineage.upstreamDepth', 'lineage.downstreamDepth', 'dagtracer.panel.textSize', 'dagtracer.panel.wordWrap',
+  'integrations.dagtracer.enabled', 'integrations.dagtracer.executable', 'integrations.dagtracer.timeoutSeconds',
+];
+
+/** The value the user set for `key` in `cfg` (folder, workspace or user settings), if any. */
+function userValue(cfg, key) {
+  const i = typeof cfg.inspect === 'function' ? cfg.inspect(key) : null;
+  if (!i) return { set: false };
+  for (const v of [i.workspaceFolderValue, i.workspaceValue, i.globalValue]) {
+    if (v !== undefined) return { set: true, value: v };
+  }
+  return { set: false };
+}
+
+/**
+ * NodeViz settings: a nodeviz.* value the user set wins, then an old dbtFlow.*
+ * value, then the default from package.json.
+ */
+function settings() {
+  const now = vscode.workspace.getConfiguration(SECTION);
+  const old = vscode.workspace.getConfiguration(LEGACY_SECTION);
+  return {
+    get(key, fallback) {
+      if (!userValue(now, key).set) {
+        const o = userValue(old, key);
+        if (o.set) return o.value;
+      }
+      return now.get(key, fallback);
+    },
+    update: (key, value, target) => now.update(key, value, target),
+  };
+}
+
+/** Old dbtFlow.* settings the user still has, e.g. ['dbtFlow.dbt.executable']. */
+function legacySettingsInUse() {
+  const old = vscode.workspace.getConfiguration(LEGACY_SECTION);
+  return SETTING_KEYS.filter((k) => userValue(old, k).set).map((k) => `${LEGACY_SECTION}.${k}`);
+}
+
+/** " and added it to _marts__models.yml", or '' when no .yml was touched. */
+const ymlNote = (r) => (r && r.yml && r.yml.length ? ` and added ${r.yml.length > 1 ? 'them' : 'it'} to ${r.yml.join(', ')}` : '');
+
+const affectsSetting = (e, key) =>
+  e.affectsConfiguration(`${SECTION}.${key}`) || e.affectsConfiguration(`${LEGACY_SECTION}.${key}`);
 
 class Controller {
   constructor(context) {
@@ -48,6 +136,8 @@ class Controller {
     this.integrationResults = new Map(); // "<id>/result" -> last result, replayed to a canvas that opens later
     this.dbtTerminal = null; // the "NodeViz" terminal dbt commands are typed into
     this.dbtTerminalRoot = null; // the folder that terminal is in
+    this.dbtTerminalReady = null; // resolves when that terminal's shell takes input
+    this.dbtQueue = null; // dbt lines waiting to be typed, in click order
   }
 
   // ------------------------------------------------------------ project
@@ -60,20 +150,28 @@ class Controller {
     }
     let root = forceRoot;
     if (!root) {
-      const configured = vscode.workspace.getConfiguration('dbtFlow').get('projectPath');
+      const configured = settings().get('projectPath');
       if (configured) {
         root = path.isAbsolute(configured) ? configured : path.join(folders[0], configured);
       }
     }
     if (!root) {
       const roots = findProjectRoots(folders, this.io);
-      const remembered = this.context.workspaceState.get('dbtFlow.root');
+      const ws = this.context.workspaceState;
+      const remembered = ws.get('nodeviz.root') || ws.get('dbtFlow.root');
       root = roots.includes(remembered) ? remembered : roots[0] || folders[0];
       this.roots = roots;
     }
     this.model = new FlowModel(this.io);
     this.model.open(root);
     if (this.model.loadError) vscode.window.showWarningMessage(`NodeViz: ${this.model.loadError}`);
+  }
+
+  /** True when the workspace has a dbt_project.yml (3 folders deep at most), or a project folder is set. */
+  workspaceHasProject() {
+    if (settings().get('projectPath')) return true;
+    const folders = (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
+    return folders.length > 0 && findProjectRoots(folders, this.io).length > 0;
   }
 
   async selectProject() {
@@ -88,7 +186,7 @@ class Controller {
       { placeHolder: 'Which dbt project should NodeViz show?' }
     );
     if (!pick) return;
-    await this.context.workspaceState.update('dbtFlow.root', pick.root);
+    await this.context.workspaceState.update('nodeviz.root', pick.root);
     this.loadProject(pick.root);
     this.broadcast();
   }
@@ -201,6 +299,11 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     };
     const handle = this.attach(panel.webview, 'panel', panel);
     this.panel = panel;
+    if (typeof panel.onDidChangeViewState === 'function') {
+      panel.onDidChangeViewState((e) => {
+        if (e && e.webviewPanel && e.webviewPanel.active) this.recheckMissingIntegrations();
+      });
+    }
     panel.onDidDispose(() => {
       handle.dispose();
       this.panel = null;
@@ -224,7 +327,7 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
           if (/^[a-z][a-z0-9-]*\/result$/.test(msg.type)) this.integrationResults.set(msg.type, msg);
           for (const s of this.surfaces) s.webview.postMessage(msg);
         },
-        setting: (id, key) => vscode.workspace.getConfiguration('dbtFlow').get(`integrations.${id}.${key}`),
+        setting: (id, key) => settings().get(`integrations.${id}.${key}`),
         ask: (o) =>
           vscode.window.showInputBox({ prompt: o.prompt, placeHolder: o.placeHolder, value: o.value, validateInput: o.validate }),
         pick: (o) => this.pickWithTyping(o),
@@ -243,6 +346,23 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     } catch (e) {
       this.integrations = null;
       console.error(`NodeViz: integrations are off (${e.message})`);
+    }
+  }
+
+  /**
+   * A tool installed while VS Code is open (e.g. `uv tool install` for DAGtracer)
+   * is picked up when the user comes back to the canvas or the window, without a
+   * reload. Only missing tools are checked, at most every few seconds. Never throws.
+   */
+  async recheckMissingIntegrations() {
+    if (!this.integrations) return;
+    try {
+      const ready = await this.integrations.recheckMissing();
+      if (!ready.length || typeof vscode.window.setStatusBarMessage !== 'function') return;
+      const titles = this.integrations.status().filter((s) => ready.includes(s.id)).map((s) => s.title);
+      vscode.window.setStatusBarMessage(`NodeViz: ${titles.join(', ')} is ready`, 5000);
+    } catch {
+      /* the canvas carries on without it */
     }
   }
 
@@ -353,17 +473,17 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
   }
 
   sendTraceSettings(surfaces = this.surfaces) {
-    const config = vscode.workspace.getConfiguration('dbtFlow');
-    const settings = {
+    const config = settings();
+    const traceSettings = {
       type: 'dagtracer/settings',
       textSize: config.get('dagtracer.panel.textSize', 12),
       wordWrap: config.get('dagtracer.panel.wordWrap', true),
     };
-    for (const surface of surfaces) surface.webview.postMessage(settings);
+    for (const surface of surfaces) surface.webview.postMessage(traceSettings);
   }
 
   sendLineageSettings(surfaces = this.surfaces) {
-    const config = vscode.workspace.getConfiguration('dbtFlow');
+    const config = settings();
     for (const surface of surfaces) surface.webview.postMessage({
       type: 'lineageSettings',
       upstreamDepth: config.get('lineage.upstreamDepth', 2),
@@ -453,13 +573,14 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
         for (const s of this.surfaces) s.webview.postMessage({ type: 'synced', summary: r.summary });
         return;
       }
-      case 'undo': {
-        const r = m.undo();
-        return this.report(r, r.ok ? r.message : null);
-      }
+      case 'undo':
       case 'redo': {
-        const r = m.redo();
-        return this.report(r, r.ok ? r.message : null);
+        const r = msg.type === 'undo' ? m.undo() : m.redo();
+        this.report(r, r.ok ? r.message : null);
+        if (r.ok) {
+          for (const s of this.surfaces) s.webview.postMessage({ type: 'stepped', verb: r.verb, label: r.label, next: r.next });
+        }
+        return;
       }
       case 'refresh':
         m.refresh();
@@ -483,17 +604,17 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
         return this.openPath(abs, surface);
       }
       case 'createFile': {
-        const r = m.createFiles([msg.id]);
-        this.report(r, `Created ${msg.id}.sql`);
-        if (r.ok && vscode.workspace.getConfiguration('dbtFlow').get('openCreatedFile')) {
+        const r = m.createFiles([msg.id], { modelsYml: settings().get('addToModelsYml') });
+        this.report(r, `Created ${msg.id}.sql${ymlNote(r)}`);
+        if (r.ok && settings().get('openCreatedFile')) {
           this.openFile(msg.id, surface);
         }
         return;
       }
       case 'createAll': {
         const ids = m.getView().nodes.filter((n) => n.kind === 'planned').map((n) => n.id);
-        const r = m.createFiles(ids);
-        return this.report(r, r.ok ? `Created ${ids.length} file${ids.length > 1 ? 's' : ''}` : null);
+        const r = m.createFiles(ids, { modelsYml: settings().get('addToModelsYml') });
+        return this.report(r, r.ok ? `Created ${ids.length} file${ids.length > 1 ? 's' : ''}${ymlNote(r)}` : null);
       }
       case 'selectProject':
         return this.selectProject();
@@ -515,38 +636,58 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     if (!m || !m.cfg) return;
     const node = id ? m.nodes.get(id) : null;
     if (id && !node) return;
-    const config = vscode.workspace.getConfiguration('dbtFlow');
+    const config = settings();
+    const shell = terminalShell();
     const plan = dbtrun.planDbt({
       command,
       node: node && { id: node.id, name: node.name, kind: node.kind },
       executable: config.get('dbt.executable'),
       target: config.get('dbt.target'),
+      shell,
     });
     if (!plan.ok) {
       vscode.window.showWarningMessage(`NodeViz: ${plan.message}`);
       return;
     }
     if (vscode.workspace.saveAll) await vscode.workspace.saveAll(false);
-    const term = this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'));
-    term.show(true);
-    term.sendText(plan.line);
+    // One line at a time, in click order, even while a new terminal is still starting.
+    const send = async () => {
+      const term = await this.dbtTerminalFor(m.cfg.root, config.get('dbt.envFile'), shell);
+      term.show(true);
+      term.sendText(plan.line);
+    };
+    this.dbtQueue = (this.dbtQueue || Promise.resolve()).then(send, send);
+    return this.dbtQueue;
   }
 
-  /** The "NodeViz" terminal in the project folder, made (and given the env file) once. */
-  dbtTerminalFor(root, envFile) {
+  /**
+   * The "NodeViz" terminal in the project folder, made (and given the env file)
+   * once. A new terminal is shown at once, but nothing is typed until its shell
+   * is ready, so a project .venv the Python extension activates comes first.
+   */
+  async dbtTerminalFor(root, envFile, shell = 'posix') {
     let term = this.dbtTerminal;
     if (term && term.exitStatus === undefined) {
+      await this.dbtTerminalReady;
       if (this.dbtTerminalRoot !== root) {
-        term.sendText(`cd ${dbtrun.shellWord(root)}`);
+        term.sendText(dbtrun.cdLine(root, shell));
         this.dbtTerminalRoot = root;
       }
       return term;
     }
     term = vscode.window.createTerminal({ name: 'NodeViz', cwd: root });
-    const env = dbtrun.envFileLine(envFile);
-    if (env) term.sendText(env);
     this.dbtTerminal = term;
     this.dbtTerminalRoot = root;
+    this.dbtTerminalReady = whenShellReady(term);
+    term.show(true);
+    await this.dbtTerminalReady;
+    const env = dbtrun.envFileLine(envFile, shell);
+    if (env) term.sendText(env);
+    else if (String(envFile || '').trim() && !dbtrun.envFileSupported(shell)) {
+      vscode.window.showWarningMessage(
+        'NodeViz: nodeviz.dbt.envFile is not loaded in a cmd terminal. Use PowerShell or another shell as the default terminal, or set the variables yourself.'
+      );
+    }
     return term;
   }
 
@@ -558,31 +699,60 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
     if (pick) await this.runDbt(pick.command, null);
   }
 
+  /**
+   * Dragging from a box's right-hand (or bottom) dot onto another box means
+   * "the other box reads from this one". The question says that in words, offers
+   * to swap, and asks first (even with confirmFileEdits off) when the connection
+   * looks reversed, e.g. an existing model reading from a box with no file yet.
+   */
   async connect(from, to) {
     const m = this.model;
     const plan = m.planConnect(from, to);
     if (!plan.ok) return this.report(plan);
-    const config = vscode.workspace.getConfiguration('dbtFlow');
-    if (plan.fileEdit && config.get('confirmFileEdits')) {
-      const expr = plan.from.kind === 'source'
-        ? `{{ source('${plan.from.source}', '${plan.from.table}') }}`
-        : `{{ ref('${plan.from.name}') }}`;
-      const always = 'Add, and stop asking';
-      const choice = await vscode.window.showInformationMessage(
-        `Add ${expr} to ${plan.rel}?`,
-        { modal: true, detail: 'It goes in as an import CTE at the top of the file. Undo in NodeViz takes it out again.' },
-        'Add ref',
-        always
-      );
+    const config = settings();
+    // A file changes now (fileEdit) or when the box without a file is created.
+    const editsFile = plan.fileEdit || (plan.from.kind === 'planned' && plan.to.kind === 'model');
+    if (plan.suspect || (editsFile && config.get('confirmFileEdits'))) {
+      const choice = await this.askConnect(plan, m.planConnect(to, from).ok);
+      if (choice === 'swap') {
+        return this.report(m.connect(to, from), `Connected: ${plan.from.name} reads from ${plan.to.name}`);
+      }
       if (!choice) return this.broadcast();
-      if (choice === always) await config.update('confirmFileEdits', false, vscode.ConfigurationTarget.Global);
+      if (choice === 'always') await config.update('confirmFileEdits', false, vscode.ConfigurationTarget.Global);
     }
-    this.report(m.connect(from, to), `Connected ${plan.from.name} to ${plan.to.name}`);
+    const r = m.connect(from, to);
+    this.report(r, `Connected: ${plan.to.name} reads from ${plan.from.name}${r.moved ? ` (moved ${plan.to.name} next to it)` : ''}`);
+  }
+
+  /** The connect question. Resolves 'add', 'swap', 'always' or undefined (cancel). */
+  async askConnect(plan, canSwap) {
+    const { from, to } = plan;
+    const expr = from.kind === 'source' ? `{{ source('${from.source}', '${from.table}') }}` : `{{ ref('${from.name}') }}`;
+    const reader = to.rel ? path.basename(to.rel) : to.name;
+    const what = plan.fileEdit
+      ? `Adds ${expr} to ${to.rel} as an import CTE at the top of the file. Undo in NodeViz takes it out again.`
+      : to.kind === 'model'
+        ? `${from.name} has no file yet. When you create it, ${expr} is added to ${to.rel}.`
+        : `${to.name} has no file yet; the ref is written when you create it.`;
+    const swapLine = canSwap ? `\n\nSwap direction: ${from.name} reads from ${to.name} instead.` : '';
+    const detail = (plan.suspect ? `This looks reversed. ${plan.suspect}\n\n` : '') + what + swapLine;
+    const add = plan.fileEdit ? 'Add ref' : 'Connect';
+    const swap = 'Swap direction';
+    const always = 'Add, and stop asking';
+    const buttons = plan.suspect
+      ? [...(canSwap ? [swap] : []), add]
+      : [add, ...(canSwap ? [swap] : []), ...(plan.fileEdit ? [always] : [])];
+    const choice = await vscode.window.showInformationMessage(
+      `${reader} will read from ${from.name}.`,
+      { modal: true, detail },
+      ...buttons
+    );
+    return { [add]: 'add', [swap]: 'swap', [always]: 'always' }[choice];
   }
 
   /** Asks before rewriting other files when refs point at the renamed model. */
   async confirmRefEdits(question, files) {
-    const config = vscode.workspace.getConfiguration('dbtFlow');
+    const config = settings();
     if (!files.length || !config.get('confirmFileEdits')) return true;
     const list = files.slice(0, 8).join('\n') + (files.length > 8 ? `\n…and ${files.length - 8} more` : '');
     const choice = await vscode.window.showInformationMessage(
@@ -678,7 +848,7 @@ ${uiJs}<script nonce="${nonce}" src="${js}"></script>
   /**
    * A model file was renamed in Explorer: keep its box in place and update the
    * refs to it, asking the same way as a rename on the canvas does (a dialog,
-   * or no question at all when dbtFlow.confirmFileEdits is off).
+   * or no question at all when nodeviz.confirmFileEdits is off).
    */
   async onFilesRenamed(files) {
     const m = this.model;
@@ -768,31 +938,83 @@ function activate(context) {
   const ctl = new Controller(context);
 
   // A status bar button to bring the canvas back after it has been closed.
+  // Shown once there is a dbt project (or the canvas was opened by hand).
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
   status.text = '$(type-hierarchy-sub) NodeViz';
   status.tooltip = 'Open the NodeViz canvas';
-  status.command = 'dbtFlow.openPanel';
-  status.show();
+  status.command = 'nodeviz.openPanel';
+
+  // NodeViz activates in every workspace (onStartupFinished), so it notices a dbt
+  // project that is added after the folder was opened. Until there is one it
+  // shows nothing and runs nothing: no status bar button, no integrations, no refreshes.
+  let started = false;
+  let openTimer = null;
+  let probe = null;
+  context.subscriptions.push({ dispose: () => (clearTimeout(openTimer), clearTimeout(probe)) });
+
+  /** when: 'startup' (project there from the start), 'later' (project just appeared), 'manual' (Open Canvas). */
+  const start = (when) => {
+    if (started) return;
+    started = true;
+    status.show();
+    ctl.startIntegrations();
+    noticeLegacySettings(context);
+    if (when === 'manual') return;
+    if (settings().get('openOnStartup')) {
+      // On startup, wait until editors have been restored, so the canvas lands beside the code.
+      const delay = when === 'startup' ? STARTUP_DELAY_MS : 0;
+      openTimer = setTimeout(() => {
+        if (!ctl.panel) ctl.openPanel({ preserveFocus: true });
+      }, delay);
+    } else if (when === 'later') {
+      vscode.window
+        .showInformationMessage('NodeViz found a dbt project in this workspace.', 'Open Canvas')
+        .then((choice) => choice && ctl.openPanel());
+    }
+  };
+
+  /** A dbt_project.yml may have appeared: show it, unless NodeViz already shows a project. */
+  const projectAppeared = () => {
+    if (ctl.model && ctl.model.cfg && ctl.model.cfg.hasProject) return;
+    if (!ctl.workspaceHasProject()) return;
+    ctl.loadProject();
+    ctl.broadcast();
+    start('later');
+  };
+  const probeSoon = () => {
+    if (started && ctl.model && ctl.model.cfg && ctl.model.cfg.hasProject) return;
+    clearTimeout(probe);
+    probe = setTimeout(projectAppeared, 500);
+  };
 
   context.subscriptions.push(
     status,
-    vscode.commands.registerCommand('dbtFlow.openPanel', (uri) => ctl.openEditorModel(uri)),
-    vscode.commands.registerCommand('dbtFlow.refresh', () => {
+    vscode.commands.registerCommand('nodeviz.openPanel', (uri) => {
+      start('manual');
+      ctl.openEditorModel(uri);
+    }),
+    vscode.commands.registerCommand('nodeviz.refresh', () => {
       ctl.loadProject(ctl.model ? ctl.model.cfg.root : undefined);
       ctl.broadcast();
     }),
-    vscode.commands.registerCommand('dbtFlow.undo', () => ctl.handle({ type: 'undo' })),
-    vscode.commands.registerCommand('dbtFlow.redo', () => ctl.handle({ type: 'redo' })),
-    vscode.commands.registerCommand('dbtFlow.tidy', () => ctl.handle({ type: 'tidy' })),
-    vscode.commands.registerCommand('dbtFlow.createAll', () => ctl.handle({ type: 'createAll' })),
-    vscode.commands.registerCommand('dbtFlow.selectProject', () => ctl.selectProject()),
-    vscode.commands.registerCommand('dbtFlow.checkIntegrations', () => ctl.checkIntegrations()),
-    vscode.commands.registerCommand('dbtFlow.traceColumnAtCursor', () => ctl.traceColumnAtCursor()),
-    vscode.commands.registerCommand('dbtFlow.runDbt', () => ctl.pickDbtCommand()),
+    vscode.commands.registerCommand('nodeviz.undo', () => ctl.handle({ type: 'undo' })),
+    vscode.commands.registerCommand('nodeviz.redo', () => ctl.handle({ type: 'redo' })),
+    vscode.commands.registerCommand('nodeviz.tidy', () => ctl.handle({ type: 'tidy' })),
+    vscode.commands.registerCommand('nodeviz.createAll', () => ctl.handle({ type: 'createAll' })),
+    vscode.commands.registerCommand('nodeviz.selectProject', () => ctl.selectProject()),
+    vscode.commands.registerCommand('nodeviz.checkIntegrations', () => ctl.checkIntegrations()),
+    vscode.commands.registerCommand('nodeviz.traceColumnAtCursor', () => ctl.traceColumnAtCursor()),
+    vscode.commands.registerCommand('nodeviz.runDbt', () => ctl.pickDbtCommand()),
     { dispose: () => ctl.integrations && ctl.integrations.dispose() },
     vscode.window.onDidCloseTerminal
       ? vscode.window.onDidCloseTerminal((t) => {
           if (t === ctl.dbtTerminal) ctl.dbtTerminal = null;
+        })
+      : { dispose() {} },
+    // Back in VS Code after installing a tool in another terminal: look for it again.
+    vscode.window.onDidChangeWindowState
+      ? vscode.window.onDidChangeWindowState((s) => {
+          if (started && s && s.focused) ctl.recheckMissingIntegrations();
         })
       : { dispose() {} },
     vscode.window.onDidChangeActiveTextEditor(() => ctl.postActiveFile()),
@@ -805,49 +1027,64 @@ function activate(context) {
         )
       : { dispose() {} },
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!started) return projectAppeared();
       ctl.loadProject();
       ctl.broadcast();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('dbtFlow.dagtracer.panel')) ctl.sendTraceSettings();
-      if (e.affectsConfiguration('dbtFlow.lineage')) ctl.sendLineageSettings();
-      if (e.affectsConfiguration('dbtFlow.projectPath')) {
+      if (affectsSetting(e, 'dagtracer.panel')) ctl.sendTraceSettings();
+      if (affectsSetting(e, 'lineage')) ctl.sendLineageSettings();
+      if (affectsSetting(e, 'projectPath')) {
+        if (!started) return projectAppeared();
         ctl.loadProject();
         ctl.broadcast();
       }
     })
   );
 
-  // Optional tools (DAGtracer, ...). Runs in the background; the canvas never waits for it.
-  ctl.startIntegrations();
+  // Optional tools (DAGtracer, ...) start in start(), in the background; the canvas never waits for them.
   if (vscode.workspace.onDidChangeConfiguration) {
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('dbtFlow.integrations') && ctl.integrations) ctl.integrations.recheck();
+        if (affectsSetting(e, 'integrations') && ctl.integrations) ctl.integrations.recheck();
       })
     );
   }
 
   const watcher = vscode.workspace.createFileSystemWatcher('**/*.{sql,py,csv,yml,yaml}');
-  const onChange = () => ctl.scheduleRefresh();
-  watcher.onDidCreate(onChange);
+  const onChange = () => started && ctl.scheduleRefresh();
+  // A project copied in as a folder may only report some of its files: any new
+  // file is a reason to look for dbt_project.yml again (cheap, and only until one is found).
+  watcher.onDidCreate(() => {
+    probeSoon();
+    onChange();
+  });
   watcher.onDidChange(onChange);
   watcher.onDidDelete(onChange);
-  const stateWatcher = vscode.workspace.createFileSystemWatcher('**/.dbtflow.json');
-  const onState = () => ctl.scheduleRefresh(true);
+  const projectWatcher = vscode.workspace.createFileSystemWatcher('**/dbt_project.yml');
+  projectWatcher.onDidCreate(probeSoon);
+  const stateWatcher = vscode.workspace.createFileSystemWatcher('**/{.nodeviz.json,.dbtflow.json}');
+  const onState = () => started && ctl.scheduleRefresh(true);
   stateWatcher.onDidChange(onState);
   stateWatcher.onDidCreate(onState);
-  context.subscriptions.push(watcher, stateWatcher);
+  context.subscriptions.push(watcher, projectWatcher, stateWatcher);
 
-  // Open next to the code when VS Code starts, after editors have been restored.
-  if (vscode.workspace.getConfiguration('dbtFlow').get('openOnStartup')) {
-    const timer = setTimeout(() => {
-      if (!ctl.panel) ctl.openPanel({ preserveFocus: true });
-    }, STARTUP_DELAY_MS);
-    context.subscriptions.push({ dispose: () => clearTimeout(timer) });
-  }
+  if (ctl.workspaceHasProject()) start('startup');
+}
+
+/** Once per machine: say that dbtFlow.* settings are now nodeviz.* (the old ones keep working). */
+function noticeLegacySettings(context) {
+  const state = context.globalState;
+  if (!state || state.get('nodeviz.legacySettingsNotice')) return;
+  const old = legacySettingsInUse();
+  if (!old.length) return;
+  state.update('nodeviz.legacySettingsNotice', true);
+  const example = old[0].replace(`${LEGACY_SECTION}.`, `${SECTION}.`);
+  vscode.window.showInformationMessage(
+    `NodeViz settings are now called nodeviz.* instead of dbtFlow.* (e.g. ${example}). Your old settings still work; rename them when it suits you.`
+  );
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, settings };

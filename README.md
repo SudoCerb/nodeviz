@@ -26,19 +26,21 @@ Click any box to light up everything it depends on and everything that depends o
 
 ![Clicking boxes highlights their lineage](images/lineage.gif)
 
-Select a model, then enable **Hide unrelated** to show only its lineage. Set **Upstream** and **Downstream** independently: `1` shows direct neighbours, `2` includes the next level, and `0` excludes that direction. Leave a depth field empty for all levels. These limits also apply to highlighting. Search still finds hidden models; press Enter to focus a new selection. Clear the selection with Esc to show the full graph. **Rearrange on update** (enabled by default) lays out only the visible models and fits them to the canvas whenever the selection, depth, graph or flow direction changes. Turn it off to restore the saved layout. Filtering and automatic rearrangement do not change model files or the saved layout.
+Select a model to see two upstream levels and one downstream level by default. Enable **Show all** to keep unrelated models visible. Set **Upstream** and **Downstream** independently: `1` shows direct neighbours, `2` includes the next level, and `0` excludes that direction. Leave a depth field empty for all levels. These limits also apply to highlighting. Search still finds hidden models; press Enter to focus a new selection. Clear the selection with Esc to show the full graph. Turn on **Rearrange on update** (off by default) to lay out only the visible models and fit them to the canvas whenever the selection, depth, graph or flow direction changes. Turn it off to see your saved layout again. Filtering and automatic rearrangement do not change model files or the saved layout.
 
 ## Sketch a model, get the file
 
 Right-click the canvas to add a box, drag from one box to another to connect them, and choose **Create file**. NodeViz writes the `.sql` file with one import CTE per upstream model, ready for you to fill in.
 
+Drag **from the model you read from, to the model you are building**: the arrow points at the model that reads. A new box moves next to its first input, and NodeViz asks before a connection that looks backwards, with a button to swap it.
+
 ![Sketching a new model and creating its file](images/sketch.gif)
 
-Dragging a connection onto a model that already has a file adds the `ref()` to the top of that file. You are asked first.
+Dragging a connection onto a model that already has a file adds the `ref()` to the top of that file. You are asked first, in plain words: "`fct_orders.sql` will read from `stg_payments`."
 
 ## Run dbt from the canvas
 
-Right-click a box and choose **dbt build**, **run**, **test** or **compile**: it runs that model and everything upstream of it (`--select +model`), just as you would type it. The **▶** button in the tool bar runs a command on the whole project, including `seed`, `snapshot`, `docs generate`, `deps` and `debug`.
+Right-click a box and choose **dbt build**, **run**, **test** or **compile**: it runs that model and everything upstream of it (`--select +model`), just as you would type it. The **▶** button in the tool bar runs a command on the whole project, including `seed`, `snapshot`, `docs generate`, `deps`, `debug` and `clean`.
 
 ![Running dbt build on a box from its menu](images/run.gif)
 
@@ -50,13 +52,13 @@ Right-click a box, choose **Trace column…** and pick a column. NodeViz shows w
 
 ![Tracing where the region column stops](images/trace.gif)
 
-Column tracing uses [DAGtracer](https://github.com/alexD1990/DAGtracer) (`dgt`), an optional companion tool.
+Column tracing uses [DAGtracer](https://github.com/alexD1990/DAGtracer) (`dgt`), an optional companion tool. Install it with `uv tool install git+https://github.com/alexD1990/DAGtracer`, then run **▶ → docs generate** once.
 
 ## And the things you would expect
 
 - **Rename without breaking refs.** Rename a model on the canvas or in Explorer, and NodeViz offers to update every `ref()` to it.
 - **Nothing is deleted by accident.** Removing a box only takes it off the canvas; your files stay. *Show removed boxes* brings them back.
-- **Undo everything.** Ctrl+Z undoes moves, new boxes, connections and file edits. If you changed a file by hand since, it stops and tells you instead of overwriting your work.
+- **Undo everything.** Ctrl+Z undoes moves, new boxes, connections and file edits, one step per press, and says what it undid. If you changed a file by hand since, it stops and tells you instead of overwriting your work.
 - **Broken refs stand out.** A `ref()` to a model that does not exist shows as a red box, with quick fixes on its menu.
 - **Your layout, your way.** Drag boxes anywhere, tidy up with one click, and switch between left-to-right and top-to-bottom flow.
 - **Colours by folder.** `staging`, `intermediate` and `marts` get their usual colours; any other folder gets its own.
@@ -69,7 +71,19 @@ Column tracing uses [DAGtracer](https://github.com/alexD1990/DAGtracer) (`dgt`),
 
 - **VS Code 1.85 or newer.**
 - **A dbt project**: a folder with a `dbt_project.yml`. To *see* the canvas, that is all. NodeViz draws it from your `ref()` and `source()` calls, so you do not need dbt installed, a database connection or a `target/` folder.
-- **To run dbt from the canvas** (optional): dbt-core with the adapter for your warehouse (for example `pip install dbt-databricks`), installed where VS Code runs your workspace. On WSL, Dev Containers or Remote SSH, that means inside that environment.
+
+Everything else is optional. Each tool adds features, and NodeViz works without it:
+
+| Installed | What you get |
+| --- | --- |
+| NodeViz only | The canvas, lineage, sketching models into `.sql` files, ref edits, renames, undo |
+| + dbt-core and your adapter | The dbt commands: **▶** and **dbt build / run / test** on a box |
+| + [DAGtracer](https://github.com/alexD1990/DAGtracer) | **Trace column…** (needs a built project: `dbt build` and `dbt docs generate`) |
+
+Install them where VS Code runs your workspace. On WSL, Dev Containers or Remote SSH, that means inside that environment.
+
+- **dbt:** dbt-core with the adapter for your warehouse, for example `pip install dbt-core dbt-databricks`. See [step 4](#4-tell-nodeviz-how-to-run-dbt-optional).
+- **DAGtracer:** `uv tool install git+https://github.com/alexD1990/DAGtracer` (or `pipx install git+https://github.com/alexD1990/DAGtracer`). NodeViz finds `dgt` in `~/.local/bin` even when that folder is not on VS Code's `PATH`, and notices it when you come back to the canvas, so there is no need to reload.
 
 ### 1. Install NodeViz
 
@@ -87,17 +101,17 @@ From a terminal: `code --install-extension nodeviz.nodeviz`
 If the canvas does not appear:
 
 - Open it from the **NodeViz** button in the status bar, the NodeViz icon in the title bar of any `.sql` or `.yml` file, or the command palette: **NodeViz: Open Canvas**.
-- More than one dbt project in the folder? Run **NodeViz: Choose dbt Project…**, or set `dbtFlow.projectPath`.
-- Added the dbt project *after* opening the folder (for example by copying it into a freshly cloned repo)? Run **Developer: Reload Window** once. NodeViz 0.3.0 only looks for `dbt_project.yml` when the folder opens.
+- More than one dbt project in the folder? Run **NodeViz: Choose dbt Project…**, or set `nodeviz.projectPath`.
+- Added the dbt project *after* opening the folder (for example by copying it into a freshly cloned repo)? NodeViz notices the new `dbt_project.yml` and opens the canvas (or offers to, if `nodeviz.openOnStartup` is off). If it does not, run **NodeViz: Open Canvas**. NodeViz 0.3.0 needed **Developer: Reload Window** here.
 
 ### 3. Read the canvas
 
 | You see | It means |
 | --- | --- |
 | Box colour | The folder: sources green, staging blue, intermediate purple, marts orange, seeds yellow. **Legend** (bottom left) lists them |
-| Chip on a box | `source`, `seed`, or the materialization set with `config()` in the file (`table`, `view`, `incremental`) |
+| Chip on a box | `source`, `seed`, or the materialization (`table`, `view`, `incremental`): from `config()` in the file, otherwise from the folder's `+materialized` in `dbt_project.yml` |
 | Dot on the left / right | Left: what the box reads from. Right: what reads from it |
-| Solid line | A real `ref()` or `source()` in a file |
+| Solid line | A real `ref()` or `source()` in a file. The arrowhead points at the model that reads |
 | Dashed box, *no file yet* | A planned model you sketched; nothing on disk yet |
 | Dashed line | A planned connection |
 | Red box | A `ref()` to a model that does not exist (deleted or misspelt) |
@@ -121,7 +135,7 @@ python3 -m venv ~/.venvs/dbt
 ~/.venvs/dbt/bin/dbt --version                # shows dbt-core and the adapter
 ```
 
-The adapter package installs dbt-core with it. Then point NodeViz at that `dbt` with `dbtFlow.dbt.executable` (below). NodeViz then uses it whether or not the environment is activated.
+The adapter package installs dbt-core with it. Then point NodeViz at that `dbt` with `nodeviz.dbt.executable` (below). NodeViz then uses it whether or not the environment is activated.
 
 **Your own terminal is a different story.** It uses whichever `dbt` comes first on your `PATH`, which may be an older or broken install (a global pip, pyenv or Homebrew one). If the NodeViz terminal works and yours fails, or shows another version, check:
 
@@ -130,23 +144,46 @@ which dbt                          # which dbt this terminal finds
 source ~/.venvs/dbt/bin/activate   # use the venv in this terminal
 ```
 
+#### On Windows
+
+NodeViz works in VS Code on Windows with the default PowerShell terminal. The steps are the same; only the commands differ. In PowerShell, in your project folder:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install dbt-core dbt-duckdb   # or your adapter
+.venv\Scripts\dbt --version
+```
+
+With the Python extension and `.venv` as the selected interpreter, every new terminal activates `.venv`, including the NodeViz one: NodeViz waits for that before typing, so plain `dbt` works and no setting is needed. Otherwise set `nodeviz.dbt.executable` to the full path, `C:\Users\you\my-project\.venv\Scripts\dbt.exe`. In the Settings editor, type it as is. In `settings.json`, double every backslash: `"C:\\Users\\you\\my-project\\.venv\\Scripts\\dbt.exe"`.
+
+For **Trace column…**, install DAGtracer with uv (Git must be installed too):
+
+```powershell
+python -m pip install uv
+python -m uv tool install git+https://github.com/alexD1990/DAGtracer
+```
+
+uv puts `dgt.exe` in `%USERPROFILE%\.local\bin`. NodeViz looks there itself, so click back on the canvas and *Trace column…* appears.
+
+`nodeviz.dbt.envFile` works in PowerShell (same `KEY=VALUE` and `export` lines). In a **cmd** terminal it is not loaded; NodeViz says so. On WSL, follow the Linux steps above inside WSL.
+
 #### NodeViz settings
 
 Add settings to `.vscode/settings.json` **in the folder you opened** in VS Code (not in a subfolder: VS Code ignores `.vscode/` anywhere else):
 
 ```json
 {
-  "dbtFlow.dbt.executable": "/home/you/.venvs/dbt/bin/dbt",
-  "dbtFlow.dbt.target": "dev",
-  "dbtFlow.dbt.envFile": "~/.dbt.env"
+  "nodeviz.dbt.executable": "/home/you/.venvs/dbt/bin/dbt",
+  "nodeviz.dbt.target": "dev",
+  "nodeviz.dbt.envFile": "~/.dbt.env"
 }
 ```
 
 | Setting | Use it when |
 | --- | --- |
-| `dbtFlow.dbt.executable` | dbt lives in a virtual environment, or the terminal finds the wrong `dbt`. Use the full path |
-| `dbtFlow.dbt.target` | You want a target other than the default in `profiles.yml` |
-| `dbtFlow.dbt.envFile` | Your `profiles.yml` reads credentials with `env_var()` |
+| `nodeviz.dbt.executable` | dbt lives in a virtual environment, or the terminal finds the wrong `dbt`. Use the full path |
+| `nodeviz.dbt.target` | You want a target other than the default in `profiles.yml` |
+| `nodeviz.dbt.envFile` | Your `profiles.yml` reads credentials with `env_var()` |
 
 The env file holds `KEY=VALUE` or `export KEY=VALUE` lines and stays **outside** your repo:
 
@@ -176,12 +213,12 @@ Unsaved files are saved before a command runs.
 ### 6. Sketch a new model
 
 1. **Create a box.** Right-click an empty spot on the canvas → **Create new box**, and type the model name. NodeViz suggests a folder from the prefix (`stg_` → staging, `int_` → intermediate, `fct_` / `dim_` / `mart_` → marts). Change it later with **Change folder…**.
-2. **Connect its inputs.** Drag **from the right-hand dot of each model the new one should read from**, and drop it on the new box. Arrows always run from the input to the model that reads it. Planned connections are dashed.
-3. **Create the file.** Right-click the box → **Create file**. NodeViz writes the `.sql` file with one import CTE per input and a placeholder `select` at the end, and opens it.
+2. **Connect its inputs.** Drag **from the right-hand dot of each model the new one should read from**, and drop it on the new box. Arrows always run from the input to the model that reads it. Planned connections are dashed. With its first input, the new box moves next to it.
+3. **Create the file.** Right-click the box → **Create file**. NodeViz writes the `.sql` file with one import CTE per input and a placeholder `select` at the end, and opens it. If the folder has one models `.yml`, the model is added there too.
 4. **Write the logic.** Replace the placeholder `select` with your SQL and save. The box updates.
 5. **Build it.** Right-click the box → **dbt build**.
 
-**Connecting onto a model that already has a file** adds an import CTE to the top of *that* file, after a confirm dialog. Read the dialog: it names the file that will change. If it names the model you meant to read *from*, you dragged the wrong way: cancel and drag from the other box.
+**Connecting onto a model that already has a file** adds an import CTE to the top of *that* file, after a confirm dialog that says it in words: "`fct_orders.sql` will read from `mart_new`." If that is backwards, click **Swap direction**. NodeViz also asks when a connection looks backwards on its own, for example an existing model reading from a box that has no file yet.
 
 **Undo** (**Ctrl+Z** on the canvas) reverts canvas actions one step at a time, including the file edits NodeViz made. It refuses if you have edited that file by hand since, so it never throws away your own work. **Ctrl+Shift+Z** redoes.
 
@@ -191,13 +228,16 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 
 | Problem | Fix |
 | --- | --- |
-| No canvas | Open the folder that holds `dbt_project.yml` (or a parent), then **NodeViz: Open Canvas**. Project added after opening the folder: **Developer: Reload Window** |
-| ▶ runs the wrong dbt, or `command not found` | Set `dbtFlow.dbt.executable` to the full path, in `.vscode/settings.json` of the opened folder |
+| No canvas | Open the folder that holds `dbt_project.yml` (or a parent), then **NodeViz: Open Canvas** |
+| ▶ runs the wrong dbt, or `command not found` | Set `nodeviz.dbt.executable` to the full path, in `.vscode/settings.json` of the opened folder |
+| Windows: `dbt is not recognized` | dbt is in a `.venv` that is not active in the NodeViz terminal. Pick `.venv` as the Python interpreter, or set `nodeviz.dbt.executable` to `…\.venv\Scripts\dbt.exe`. Then close the **NodeViz** terminal |
 | dbt works in the NodeViz terminal but fails in yours (an `ImportError`, or another version) | Your terminal finds another `dbt`. Run `which dbt`, then `source ~/.venvs/dbt/bin/activate` |
-| `Env var required but not provided` | Set `dbtFlow.dbt.envFile`, then close the **NodeViz** terminal so it reloads the file |
-| `unable to infer all dependencies` | A stale parse cache: delete `target/partial_parse.msgpack` and run again |
-| A connection points the wrong way | **Ctrl+Z** on the canvas, then drag from the input's right-hand dot |
-| No *Trace column…* in the menu | Install DAGtracer (`dgt`), run **▶ → docs generate**, and check **NodeViz: Check Integrations** |
+| `Env var required but not provided` | Set `nodeviz.dbt.envFile`, then close the **NodeViz** terminal so it reloads the file |
+| `unable to infer all dependencies` | A stale parse cache: **▶ → clean**, then **▶ → deps** if you use packages, and run again |
+| A connection points the wrong way | **Ctrl+Z** on the canvas, then drag from the model you read from to the model you are building (the arrow points at the reader) |
+| No *Trace column…* in the menu | Install DAGtracer (`uv tool install git+https://github.com/alexD1990/DAGtracer`), then click back on the canvas: NodeViz looks for it again. Still missing? **NodeViz: Check Integrations** lists where it looked. Installed somewhere else? Set `nodeviz.integrations.dagtracer.executable` to the full path |
+| Settings in `.vscode/settings.json` seem ignored | VS Code only reads `.vscode/` in the folder you opened. Opened a repo with the project in `dbt/`? Put the settings in the repo's `.vscode/`, not in `dbt/.vscode/` |
+| `docs generate` on Databricks prints `RuntimeWarning`s about `table_owner` or `comment` | Harmless warnings from dbt's table library. Add `PYTHONWARNINGS=ignore::RuntimeWarning` to your env file to hide them |
 
 ## Reference
 
@@ -224,16 +264,17 @@ Removing a box never deletes a file. A box without a file is deleted; any other 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `dbtFlow.openOnStartup` | `true` | Open the canvas next to your code when a dbt project opens. |
-| `dbtFlow.projectPath` | empty | Folder holding `dbt_project.yml`. Empty means find it automatically. |
-| `dbtFlow.confirmFileEdits` | `true` | Ask before adding or changing a `ref()` in an existing file. |
-| `dbtFlow.openCreatedFile` | `true` | Open the new file after *Create file*. |
-| `dbtFlow.dbt.executable` | `dbt` | The dbt command, or its full path. |
-| `dbtFlow.dbt.target` | empty | Added as `--target` to every dbt command. Empty uses the profile's default. |
-| `dbtFlow.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal. |
-| `dbtFlow.integrations.dagtracer.enabled` | `true` | Offer column tracing when `dgt` is installed. |
-| `dbtFlow.integrations.dagtracer.executable` | `dgt` | The `dgt` command, or its full path. |
-| `dbtFlow.integrations.dagtracer.timeoutSeconds` | `120` | Stop a trace that takes longer than this. |
+| `nodeviz.openOnStartup` | `true` | Open the canvas next to your code when a dbt project opens. |
+| `nodeviz.projectPath` | empty | Folder holding `dbt_project.yml`. Empty means find it automatically. |
+| `nodeviz.confirmFileEdits` | `true` | Ask before adding or changing a `ref()` in an existing file. |
+| `nodeviz.openCreatedFile` | `true` | Open the new file after *Create file*. |
+| `nodeviz.addToModelsYml` | `true` | On *Create file*, add `- name: <model>` with an empty `description` to the folder's models `.yml` (for example `_marts__models.yml`). Only when the folder has exactly one `.yml` with a `models:` list; undo removes it again. |
+| `nodeviz.dbt.executable` | `dbt` | The dbt command, or its full path. |
+| `nodeviz.dbt.target` | empty | Added as `--target` to every dbt command. Empty uses the profile's default. |
+| `nodeviz.dbt.envFile` | empty | A file of `KEY=VALUE` or `export` lines loaded once into the NodeViz terminal (bash, zsh, PowerShell; not cmd). |
+| `nodeviz.integrations.dagtracer.enabled` | `true` | Offer column tracing when `dgt` is installed. |
+| `nodeviz.integrations.dagtracer.executable` | `dgt` | The `dgt` command, or its full path. With the default, NodeViz also looks in `~/.local/bin` (where `uv tool install` and `pipx` put it). |
+| `nodeviz.integrations.dagtracer.timeoutSeconds` | `120` | Stop a trace that takes longer than this. |
 
 </details>
 
@@ -258,12 +299,16 @@ select * from stg_customers
 
 New boxes go in the folder suggested by their name (`stg_` → staging, `int_` → intermediate, `fct_`/`dim_` → marts), and you can pick another.
 
+If that folder has one models `.yml` (such as `_marts__models.yml`), the new model is added to it as `- name: <model>` with an empty `description:`, ready for you to fill in. Turn this off with `nodeviz.addToModelsYml`.
+
 </details>
 
 <details>
-<summary><b>The <code>.dbtflow.json</code> file</b></summary>
+<summary><b>The <code>.nodeviz.json</code> file</b></summary>
 
-Box positions, boxes without files, their connections, the flow direction and the boxes you took off the canvas are kept in `.dbtflow.json` next to `dbt_project.yml`. Commit it if your team should see the same layout and sketches, or add it to `.gitignore` if not. It is only written after you change something on the canvas.
+Box positions, boxes without files, their connections, the flow direction and the boxes you took off the canvas are kept in `.nodeviz.json` next to `dbt_project.yml`. Commit it if your team should see the same layout and sketches, or add it to `.gitignore` if not. It is only written after you change something on the canvas.
+
+Up to 0.3.0 this file was called `.dbtflow.json`, and settings were called `dbtFlow.*`. Both still work: NodeViz reads the old file and moves it to `.nodeviz.json` the first time you change something, and reads an old setting when the `nodeviz.*` one is not set.
 
 </details>
 
@@ -285,6 +330,8 @@ npm test      # model, extension, dbt and integration tests (node --test)
 `src/` holds the logic (parsing, layout, SQL edits, undo, dbt commands) with no VS Code imports, so it is tested directly. `extension.js` wires it to VS Code, and `media/` is the canvas. Optional tools such as DAGtracer plug in under `src/integrations/`.
 
 The pictures in this README are recorded from the real canvas with `node scripts/readme-media/record.js` (needs Playwright with Chromium, and ffmpeg).
+
+Contributions are welcome: new work goes to the `dev` branch. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to run it, the branches, tests and what NodeViz promises its users.
 
 ---
 

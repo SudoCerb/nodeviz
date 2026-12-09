@@ -1,11 +1,14 @@
 'use strict';
 
 const path = require('path');
-const { readConfig, scanProject } = require('./project');
+const { readConfig, scanProject, folderMaterialization } = require('./project');
 const { generateModelSql, insertDependency, removeImportCte } = require('./sqlgen');
 const { layeredLayout, placeNew } = require('./layout');
+const { addModelEntry, hasModelsKey } = require('./modelsyml');
 
-const STATE_FILE = '.dbtflow.json';
+const STATE_FILE = '.nodeviz.json';
+// Name used up to 0.3.0. Still read; moved to STATE_FILE the first time the canvas saves.
+const LEGACY_STATE_FILE = '.dbtflow.json';
 const NAME_RE = /^[a-z_][a-z0-9_]*$/;
 const MAX_HISTORY = 200;
 const REAL_KINDS = new Set(['model', 'seed', 'snapshot', 'source']);
@@ -45,7 +48,14 @@ class FlowModel {
   open(root) {
     this.cfg = readConfig(root, this.io);
     this.statePath = path.join(root, STATE_FILE);
-    const raw = this.io.readText(this.statePath);
+    // The file the state was read from: the old .dbtflow.json until the first save.
+    this.readPath = this.statePath;
+    let raw = this.io.readText(this.statePath);
+    if (raw === null) {
+      const legacy = path.join(root, LEGACY_STATE_FILE);
+      raw = this.io.readText(legacy);
+      if (raw !== null) this.readPath = legacy;
+    }
     this.lastSavedText = raw;
     this.loadError = null;
     this.state = emptyState();
@@ -53,7 +63,7 @@ class FlowModel {
       try {
         this.state = Object.assign(emptyState(), JSON.parse(raw));
       } catch (e) {
-        this.loadError = `${STATE_FILE} could not be read (${e.message}). Starting with a fresh layout.`;
+        this.loadError = `${path.basename(this.readPath)} could not be read (${e.message}). Starting with a fresh layout.`;
       }
     }
     // Files from 0.2 may carry "home" spots from the old lock mode; boxes now move freely.
@@ -79,9 +89,12 @@ class FlowModel {
     for (const s of seeds.values()) if (!nodes.has(s.name)) nodes.set(s.name, { ...s, id: s.name, group: '' });
     for (const [name, spec] of Object.entries(this.state.planned)) {
       if (nodes.has(name)) continue; // a file with this name exists now
+      // What dbt_project.yml will make it, so the chip is right before the file exists.
+      const materialized = folderMaterialization(this.cfg, spec.folder || '');
       nodes.set(name, {
         id: name, name, kind: 'planned', modelDir: spec.modelDir, folder: spec.folder || '',
         group: spec.folder ? spec.folder.split('/')[0] : '',
+        materialized, materializedFrom: materialized ? 'project' : null,
       });
     }
 
@@ -212,11 +225,16 @@ class FlowModel {
     }
     this.lastSavedText = JSON.stringify(out, null, 2) + '\n';
     this.io.writeText(this.statePath, this.lastSavedText);
+    // Moving from the old .dbtflow.json: one state file, not two that drift apart.
+    if (this.readPath !== this.statePath) {
+      if (this.io.exists(this.readPath)) this.io.remove(this.readPath);
+      this.readPath = this.statePath;
+    }
   }
 
-  /** True when .dbtflow.json on disk differs from what we last wrote (e.g. after git pull). */
+  /** True when the state file on disk differs from what we last wrote (e.g. after git pull). */
   stateChangedOnDisk() {
-    const raw = this.io.readText(this.statePath);
+    const raw = this.io.readText(this.readPath || this.statePath);
     return raw !== null && raw !== this.lastSavedText;
   }
 
@@ -243,6 +261,7 @@ class FlowModel {
         group: n.group || '',
         rel: n.rel || null,
         materialized: n.materialized || null,
+        materializedFrom: n.materializedFrom || null,
         language: n.language || null,
         x: p.x,
         y: p.y,
@@ -353,7 +372,8 @@ class FlowModel {
     to.push(entry);
     this.refresh();
     this.saveState();
-    return { ok: true, message: `${verb}: ${entry.label}` };
+    const next = from.length ? from[from.length - 1].label : null;
+    return { ok: true, message: `${verb}: ${entry.label}`, verb, label: entry.label, next };
   }
 
   // ---------------------------------------------------------------- names & folders
@@ -689,14 +709,34 @@ class FlowModel {
       if (to.language === 'python') return { ok: false, message: `Add dbt.ref("${from.name}") to ${to.rel} by hand for now.` };
       if (this.io.isDirty(to.abs)) return { ok: false, message: `Save ${to.rel} first: it has unsaved changes.` };
     }
-    return { ok: true, fileEdit, rel: fileEdit ? to.rel : null, from, to };
+    return { ok: true, fileEdit, rel: fileEdit ? to.rel : null, from, to, suspect: this.likelyReversed(from, to) };
+  }
+
+  /**
+   * Why a connection from → to is probably drawn the wrong way round, or null.
+   * Dragging from the right-hand dot means "to reads from from"; with a new box
+   * placed where you right-clicked, that is easy to get backwards.
+   */
+  likelyReversed(from, to) {
+    if (from.kind === 'planned' && to.kind === 'model') {
+      return `${to.name} already has a file, and ${from.name} does not exist yet. New models usually read from existing ones, not the other way round.`;
+    }
+    const lf = this.layerHint(from.id);
+    const lt = this.layerHint(to.id);
+    if (lf !== null && lt !== null && lf > lt && lt > 0) {
+      return `${from.name} is in ${from.group}/, which usually comes after ${to.group}/.`;
+    }
+    return null;
   }
 
   connect(fromId, toId) {
     const plan = this.planConnect(fromId, toId);
     if (!plan.ok) return plan;
     const { from, to } = plan;
-    return this.transact(`Connect ${from.name} to ${to.name}`, (write) => {
+    // A box without a file that gets its first input moves next to it, downstream,
+    // when it sits upstream of it now (it went where you right-clicked).
+    const firstInput = to.kind === 'planned' && !this.edges.some((e) => e.to === toId);
+    return this.transact(`Connect ${from.name} → ${to.name}`, (write) => {
       if (plan.fileEdit) {
         const sql = this.io.readText(to.abs) || '';
         const { sql: next, changed } = insertDependency(sql, depFor(from));
@@ -704,7 +744,25 @@ class FlowModel {
       } else {
         this.state.plannedEdges.push({ from: fromId, to: toId });
       }
+      const moved = firstInput && this.placeDownstream(fromId, toId);
+      return { ok: true, moved };
     });
+  }
+
+  /** Moves `toId` next to `fromId` on the downstream side if it is not there yet. True if it moved. */
+  placeDownstream(fromId, toId) {
+    const pos = this.state.positions;
+    const a = pos[fromId];
+    const b = pos[toId];
+    if (!a || !b) return false;
+    const tb = this.direction() === 'TB';
+    if (tb ? b.y > a.y : b.x > a.x) return false;
+    const others = {};
+    for (const [id, p] of Object.entries(pos)) {
+      if (id !== toId && this.nodes.has(id) && !this.isHidden(this.nodes.get(id))) others[id] = p;
+    }
+    pos[toId] = placeNew(toId, [...this.edges, { from: fromId, to: toId }], others, this.direction());
+    return true;
   }
 
   disconnect(fromId, toId) {
@@ -731,7 +789,25 @@ class FlowModel {
     return path.join(dir.abs, ...(spec.folder ? spec.folder.split('/') : []), name + '.sql');
   }
 
-  createFiles(ids) {
+  /**
+   * The one .yml in `dir` with a top-level models: list (e.g. _marts__models.yml),
+   * or null when there is none or more than one, so NodeViz never has to guess.
+   */
+  modelsYmlIn(dir) {
+    if (!this.io.isDir(dir)) return null;
+    const hits = this.io
+      .listDir(dir)
+      .filter((e) => !e.isDir && /\.ya?ml$/i.test(e.name))
+      .map((e) => path.join(dir, e.name))
+      .filter((abs) => hasModelsKey(this.io.readText(abs)));
+    return hits.length === 1 ? hits[0] : null;
+  }
+
+  /**
+   * opts.modelsYml: also add `- name: <model>` to the folder's models .yml
+   * (see modelsYmlIn). Part of the same undo step.
+   */
+  createFiles(ids, opts = {}) {
     const names = ids.filter((id) => this.nodes.get(id) && this.nodes.get(id).kind === 'planned');
     if (!names.length) return { ok: false, message: 'There are no boxes without a file.' };
     for (const name of names) {
@@ -742,6 +818,7 @@ class FlowModel {
     }
     const label = names.length === 1 ? `Create file ${names[0]}.sql` : `Create ${names.length} files`;
     const created = [];
+    const yml = [];
     return this.transact(label, (write) => {
       // Upstream first, so a model's refs point at files created earlier in the batch.
       const order = names.slice().sort((a, b) => this.depth(a) - this.depth(b));
@@ -755,6 +832,17 @@ class FlowModel {
         const abs = this.targetPath(name);
         write(abs, generateModelSql(deps));
         created.push(abs);
+        if (opts.modelsYml) {
+          const ymlAbs = this.modelsYmlIn(path.dirname(abs));
+          if (ymlAbs && !this.io.isDirty(ymlAbs)) {
+            const r = addModelEntry(this.io.readText(ymlAbs), name);
+            if (r.changed) {
+              write(ymlAbs, r.text);
+              const rel = path.relative(this.cfg.root, ymlAbs).split(path.sep).join('/');
+              if (!yml.includes(rel)) yml.push(rel);
+            }
+          }
+        }
 
         // Downstream models that already have files get the new ref added now.
         for (const e of this.state.plannedEdges.filter((x) => x.from === name)) {
@@ -769,7 +857,7 @@ class FlowModel {
         this.state.plannedEdges = this.state.plannedEdges.filter((x) => x.to !== name && !x.done);
         delete this.state.planned[name];
       }
-      return { ok: true, created };
+      return { ok: true, created, yml };
     });
   }
 
@@ -807,4 +895,4 @@ function depFor(node) {
     : { kind: 'ref', name: node.name };
 }
 
-module.exports = { FlowModel, STATE_FILE };
+module.exports = { FlowModel, STATE_FILE, LEGACY_STATE_FILE };

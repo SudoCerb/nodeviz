@@ -7,11 +7,11 @@ const os = require('os');
 const path = require('path');
 const { FlowModel } = require('../src/model');
 const { createNodeIO } = require('../src/nodeio');
-const { parseModel, readPathList } = require('../src/parser');
+const { parseModel, readPathList, readModelMaterializations } = require('../src/parser');
 const { insertDependency, generateModelSql } = require('../src/sqlgen');
 
 function fixture(files) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dbtflow-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nodeviz-'));
   for (const [rel, text] of Object.entries(files)) {
     const abs = path.join(root, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -42,6 +42,57 @@ test('parser handles ref forms, sources, comments and config', () => {
   assert.deepEqual(p.refs.sort(), ['a', 'b', 'c']);
   assert.deepEqual(p.sources, ['raw.events']);
   assert.equal(p.materialized, 'incremental');
+});
+
+test('readModelMaterializations reads folder defaults from dbt_project.yml', () => {
+  const yml = [
+    "name: 'shop'",
+    'models:',
+    '  shop:',
+    '    +materialized: view   # project default',
+    '    marts:',
+    '      +materialized: table',
+    '      finance:',
+    '        materialized: "incremental"',
+    '    staging:',
+    '      +meta:',
+    '        materialized: ignored',
+    '      +tags: ["a"]',
+    '    jinja:',
+    "      +materialized: \"{{ 'table' if target.name == 'prod' else 'view' }}\"",
+    '  some_package:',
+    '    +materialized: ephemeral',
+    'seeds:',
+    '  shop:',
+    '    +materialized: seed',
+  ].join('\n');
+  assert.deepEqual(readModelMaterializations(yml, 'shop'), [
+    { path: [], materialized: 'view' },
+    { path: ['marts'], materialized: 'table' },
+    { path: ['marts', 'finance'], materialized: 'incremental' },
+  ]);
+  assert.deepEqual(readModelMaterializations('name: x\n', 'x'), []);
+});
+
+test('materialization chip: config() in the file wins, then the deepest folder in dbt_project.yml', () => {
+  const root = fixture({
+    ...PROJECT,
+    'dbt_project.yml': "name: 'shop'\nmodels:\n  shop:\n    marts:\n      +materialized: table\n    staging:\n      +materialized: view\n",
+    'model/staging/stg_inc.sql': "{{ config(materialized='incremental') }}\nselect 1\n",
+  });
+  const m = new FlowModel(createNodeIO());
+  m.open(root);
+  const by = (id) => m.getView().nodes.find((n) => n.id === id);
+  // fct_orders has config(materialized='table') itself.
+  assert.deepEqual([by('fct_orders').materialized, by('fct_orders').materializedFrom], ['table', 'file']);
+  assert.deepEqual([by('py_model').materialized, by('py_model').materializedFrom], ['table', 'project']);
+  assert.deepEqual([by('stg_orders').materialized, by('stg_orders').materializedFrom], ['view', 'project']);
+  assert.equal(by('stg_inc').materialized, 'incremental');
+  // A model outside any configured folder gets nothing.
+  assert.equal(by('broken').materialized, null);
+  // A box without a file already knows what it will be.
+  m.createBox('mart_new', { modelDir: 'model', folder: 'marts' }, 0, 0);
+  assert.equal(by('mart_new').materialized, 'table');
 });
 
 test('readPathList reads inline and block lists', () => {
@@ -96,7 +147,7 @@ test('reads an existing project: model folder fallback, sources, seeds, missing 
   assert.ok(byId['source:shop.orders'].x < byId.stg_orders.x);
   assert.ok(byId.stg_orders.x < byId.fct_orders.x);
   // Opening the view must not write anything to the repo.
-  assert.equal(fs.existsSync(path.join(root, '.dbtflow.json')), false);
+  assert.equal(fs.existsSync(path.join(root, '.nodeviz.json')), false);
 });
 
 test('connect between existing files writes a ref, and undo restores the file', () => {
@@ -112,6 +163,58 @@ test('connect between existing files writes a ref, and undo restores the file', 
   assert.equal(read(root, 'model/marts/fct_orders.sql'), original);
   assert.ok(m.redo().ok);
   assert.match(read(root, 'model/marts/fct_orders.sql'), /ref\('stg_customers'\)/);
+});
+
+test('connections that look reversed are flagged; a new box moves downstream of its first input', () => {
+  const root = fixture(PROJECT);
+  const m = new FlowModel(createNodeIO());
+  m.open(root);
+  // marts → staging is unusual.
+  assert.match(m.planConnect('fct_orders', 'stg_customers').suspect, /comes after/);
+  assert.equal(m.planConnect('stg_customers', 'fct_orders').suspect, null);
+  // A box without a file feeding a model that has one is almost always a mistake.
+  const fct = m.getView().nodes.find((n) => n.id === 'fct_orders');
+  assert.ok(m.createBox('mart_new', { modelDir: 'model', folder: 'marts' }, fct.x - 400, fct.y).ok);
+  assert.match(m.planConnect('mart_new', 'fct_orders').suspect, /does not exist yet/);
+
+  // The right way round: mart_new reads from fct_orders, so it moves to the right of it.
+  const r = m.connect('fct_orders', 'mart_new');
+  assert.ok(r.ok && r.moved, r.message);
+  const box = m.getView().nodes.find((n) => n.id === 'mart_new');
+  assert.ok(box.x > fct.x, `${box.x} > ${fct.x}`);
+  // Connecting and moving is one undo step.
+  assert.ok(m.undo().ok);
+  const back = m.getView();
+  assert.equal(back.nodes.find((n) => n.id === 'mart_new').x, fct.x - 400);
+  assert.ok(!back.edges.some((e) => e.to === 'mart_new'));
+  // A box already downstream stays where it is.
+  m.moveNode('mart_new', fct.x + 600, fct.y + 300);
+  assert.equal(m.connect('fct_orders', 'mart_new').moved, false);
+  assert.equal(m.getView().nodes.find((n) => n.id === 'mart_new').y, fct.y + 300);
+});
+
+test('user test 2026-11-13: one undo after a wrong connection keeps the created file', () => {
+  const root = fixture(PROJECT);
+  const m = new FlowModel(createNodeIO());
+  m.open(root);
+  const fctBefore = read(root, 'model/marts/fct_orders.sql');
+  assert.ok(m.createBox('mart_campaign', { modelDir: 'model', folder: 'marts' }, 0, 400).ok);
+  assert.ok(m.connect('stg_orders', 'mart_campaign').ok);
+  assert.ok(m.createFiles(['mart_campaign']).ok);
+  const created = read(root, 'model/marts/mart_campaign.sql');
+  // The wrong way round: fct_orders now reads from the new model.
+  assert.ok(m.connect('mart_campaign', 'fct_orders').ok);
+  assert.match(read(root, 'model/marts/fct_orders.sql'), /ref\('mart_campaign'\)/);
+
+  const r = m.undo();
+  assert.ok(r.ok);
+  assert.deepEqual([r.label, r.next], ['Connect mart_campaign → fct_orders', 'Create file mart_campaign.sql']);
+  assert.equal(read(root, 'model/marts/fct_orders.sql'), fctBefore);
+  assert.equal(read(root, 'model/marts/mart_campaign.sql'), created, 'the created file is still there');
+  assert.equal(m.nodes.get('mart_campaign').kind, 'model');
+  // Only a second undo takes the file away.
+  assert.equal(m.undo().label, 'Create file mart_campaign.sql');
+  assert.ok(!fs.existsSync(path.join(root, 'model/marts/mart_campaign.sql')));
 });
 
 test('connect refuses loops and connections into sources', () => {
@@ -145,6 +248,30 @@ test('old .dbtflow.json with lock "home" spots still loads', () => {
   m.open(root);
   const n = m.getView().nodes.find((x) => x.id === 'fct_orders');
   assert.deepEqual([n.x, n.y, n.home], [5, 6, undefined]);
+});
+
+test('state moves from .dbtflow.json to .nodeviz.json on the first save', () => {
+  const root = fixture({
+    ...PROJECT,
+    '.dbtflow.json': JSON.stringify({ version: 1, direction: 'TB', positions: { fct_orders: { x: 5, y: 6 } }, planned: {}, plannedEdges: [] }),
+  });
+  const m = new FlowModel(createNodeIO());
+  m.open(root);
+  assert.equal(m.direction(), 'TB');
+  assert.equal(m.stateChangedOnDisk(), false);
+  // Only reading: the old file stays where it is.
+  assert.ok(fs.existsSync(path.join(root, '.dbtflow.json')));
+  assert.ok(!fs.existsSync(path.join(root, '.nodeviz.json')));
+  assert.ok(m.moveNode('stg_orders', 10, 20).ok);
+  assert.ok(!fs.existsSync(path.join(root, '.dbtflow.json')), 'old file is gone');
+  const state = JSON.parse(read(root, '.nodeviz.json'));
+  assert.deepEqual([state.direction, state.positions.fct_orders.x, state.positions.stg_orders.x], ['TB', 5, 10]);
+  assert.equal(m.stateChangedOnDisk(), false);
+  // .nodeviz.json wins when both exist (e.g. a teammate still on 0.3.0 pushed the old one).
+  fs.writeFileSync(path.join(root, '.dbtflow.json'), JSON.stringify({ version: 1, direction: 'LR', positions: {} }));
+  const again = new FlowModel(createNodeIO());
+  again.open(root);
+  assert.equal(again.direction(), 'TB');
 });
 
 test('rename a model from the canvas: file, refs and position follow; one undo reverts all', () => {
@@ -267,7 +394,7 @@ test('sync with files: an emptied canvas gets every model back, laid out left to
   };
   const hidden = { source: 'missing', test: 'missing', source1: 'model', source2: 'model', source3: 'model',
     source4: 'model', prep1: 'model', prep2: 'model', mart: 'model' };
-  files['.dbtflow.json'] = JSON.stringify({ version: 1, positions: {}, planned: {}, plannedEdges: [], hidden });
+  files['.nodeviz.json'] = JSON.stringify({ version: 1, positions: {}, planned: {}, plannedEdges: [], hidden });
   const root = fixture(files);
   const m = new FlowModel(createNodeIO());
   m.open(root);
@@ -326,7 +453,7 @@ test('flow direction: top to bottom puts downstream below, is saved, and undo sw
   assert.ok(at('source:shop.orders').y < at('stg_orders').y, 'sources above staging');
   assert.ok(at('stg_orders').y < at('fct_orders').y, 'staging above marts');
   assert.equal(at('stg_orders').y, at('stg_customers').y, 'one layer per row');
-  assert.equal(JSON.parse(read(root, '.dbtflow.json')).direction, 'TB');
+  assert.equal(JSON.parse(read(root, '.nodeviz.json')).direction, 'TB');
   // A reload keeps the direction.
   const again = new FlowModel(createNodeIO());
   again.open(root);
@@ -395,7 +522,7 @@ test('empty project: plan boxes, connect, create all files', () => {
   assert.ok(m.undo().ok);
   assert.equal(fs.existsSync(path.join(root, 'models/marts/fct_orders.sql')), false);
   assert.equal(m.getView().plannedCount, 3);
-  const state = JSON.parse(read(root, '.dbtflow.json'));
+  const state = JSON.parse(read(root, '.nodeviz.json'));
   assert.equal(state.plannedEdges.length, 2);
 });
 
@@ -410,7 +537,7 @@ test('creating a planned upstream adds its ref into an existing downstream file'
   assert.doesNotMatch(read(root, 'model/marts/fct_orders.sql'), /stg_payments/);
   assert.ok(m.createFiles(['stg_payments']).ok);
   assert.match(read(root, 'model/marts/fct_orders.sql'), /ref\('stg_payments'\)/);
-  assert.equal(JSON.parse(read(root, '.dbtflow.json')).plannedEdges.length, 0);
+  assert.equal(JSON.parse(read(root, '.nodeviz.json')).plannedEdges.length, 0);
 });
 
 test('undo refuses to overwrite a file edited by hand afterwards', () => {

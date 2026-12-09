@@ -133,7 +133,9 @@
   const validDepth = (v) => Number.isSafeInteger(v) && v >= 0 ? v : null;
   let upstreamDepth = 2;
   let downstreamDepth = 1;
-  let rearrangeOnUpdate = saved.rearrangeOnUpdate !== false;
+  // Off unless turned on: when on, the saved layout is not shown, moves are not saved
+  // and every selection change fits the whole graph again.
+  let rearrangeOnUpdate = saved.rearrangeOnUpdate === true;
   let layoutKey = null;
   let layoutApplied = false;
   let visibleIds = null;
@@ -338,7 +340,13 @@
       text.append(el('div', 'title', n.name));
       const metaRow = el('div', 'meta');
       metaRow.append(el('span', 'path', meta));
-      if (chip) metaRow.append(el('span', 'chip', chip));
+      if (chip) {
+        const c = el('span', 'chip', chip);
+        if (n.materializedFrom === 'project' && chip === n.materialized) {
+          c.title = `${chip}: set for this folder in dbt_project.yml`;
+        }
+        metaRow.append(c);
+      }
       text.append(metaRow);
       node.append(text);
 
@@ -370,12 +378,15 @@
       const line = svg('path', 'line');
       line.setAttribute('stroke', `url(#eg${i})`);
       const pulse = svg('path', 'pulse');
+      // A small arrowhead at the downstream end, so direction shows without knowing the port sides.
+      const arrow = svg('path', 'arrow');
+      arrow.setAttribute('fill', colorOf(byId.get(e.to)));
       const hit = svg('path', 'edge-hit');
       hit.dataset.from = e.from;
       hit.dataset.to = e.to;
-      g.append(line, pulse, hit);
+      g.append(line, pulse, arrow, hit);
       edgeLayer.append(g);
-      edgeEls.push({ e, g, line, pulse, hit, grad });
+      edgeEls.push({ e, g, line, pulse, arrow, hit, grad });
     });
     updateEdges();
     renderChrome();
@@ -409,12 +420,19 @@
   }
 
   function updateEdges(onlyId) {
-    for (const { e, line, pulse, hit, grad } of edgeEls) {
+    for (const { e, line, pulse, arrow, hit, grad } of edgeEls) {
       if (onlyId && e.from !== onlyId && e.to !== onlyId) continue;
       const { d, x1, y1, x2, y2 } = edgeD(pos.get(e.from), pos.get(e.to));
       line.setAttribute('d', d);
       pulse.setAttribute('d', d);
       hit.setAttribute('d', d);
+      // Curves enter along the flow, so the arrow points right (or down when top to bottom).
+      arrow.setAttribute(
+        'd',
+        isTB()
+          ? `M${x2},${y2} L${x2 - 4.5},${y2 - 8} L${x2 + 4.5},${y2 - 8} Z`
+          : `M${x2},${y2} L${x2 - 8},${y2 - 4.5} L${x2 - 8},${y2 + 4.5} Z`
+      );
       // A gradient across zero width is invisible, so give vertical links a nudge.
       grad.setAttribute('x1', x1);
       grad.setAttribute('y1', y1);
@@ -1048,8 +1066,12 @@
     }
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    if (mod && key === 'z' && !e.shiftKey) post({ type: 'undo' });
-    else if ((mod && key === 'z' && e.shiftKey) || (mod && key === 'y')) post({ type: 'redo' });
+    // Holding Ctrl+Z must not undo step after step: one press, one step.
+    const undoKey = mod && key === 'z' && !e.shiftKey;
+    const redoKey = (mod && key === 'z' && e.shiftKey) || (mod && key === 'y');
+    if ((undoKey || redoKey) && e.repeat) e.preventDefault();
+    else if (undoKey) post({ type: 'undo' });
+    else if (redoKey) post({ type: 'redo' });
     else if (mod && key === 'f') $('search').focus();
     else if (!mod && key === 'f') fit();
     else if (!mod && (key === '+' || key === '=')) zoomCenter(t.k * 1.2);
@@ -1157,7 +1179,7 @@
 
   // ------------------------------------------------------------------ integrations
   // Integration UIs (media/integrations/<id>.js) are loaded before this file and
-  // queue themselves in window.dbtFlowPlugins as { id, init(api) }. Each gets the
+  // queue themselves in window.nodevizPlugins as { id, init(api) }. Each gets the
   // small API below. Every hook call is wrapped, so a broken integration UI is
   // logged to the console and the canvas carries on without it.
 
@@ -1220,7 +1242,7 @@
   }
 
   function loadPlugins() {
-    for (const p of Array.isArray(window.dbtFlowPlugins) ? window.dbtFlowPlugins : []) {
+    for (const p of Array.isArray(window.nodevizPlugins) ? window.nodevizPlugins : []) {
       try {
         if (p && typeof p.id === 'string' && typeof p.init === 'function') p.init(pluginApi(p.id));
       } catch (err) {
@@ -1270,6 +1292,10 @@
       applyHighlight();
     } else if (msg.type === 'focusModel') {
       focusModel(msg.id);
+    } else if (msg.type === 'stepped') {
+      // What undo/redo just reverted, and what the next press would do, so a second press is a choice.
+      const next = msg.next ? ` · Next ${msg.verb.toLowerCase()}: ${msg.next}` : '';
+      toast(`${msg.verb === 'Undo' ? 'Undid' : 'Redid'}: ${msg.label}${next}`, 5000);
     } else if (msg.type === 'activeFile') {
       // The extension resends this after every change; only react when the file really changed.
       if (msg.id === activeId) return;

@@ -31,7 +31,7 @@ test('runTool: non-zero exit is not ok, stderr is kept', async () => {
 });
 
 test('runTool: missing executable resolves with not_found', async () => {
-  const r = await runTool('dbtflow-no-such-tool-xyz', ['--version']);
+  const r = await runTool('nodeviz-no-such-tool-xyz', ['--version']);
   assert.equal(r.ok, false);
   assert.equal(r.error, 'not_found');
 });
@@ -194,7 +194,7 @@ test('host: turned off in settings', async () => {
 });
 
 test('host: modules that fail to load or have the wrong shape are recorded as failed', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbtflow-int-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodeviz-int-'));
   fs.mkdirSync(path.join(dir, 'broken'));
   fs.writeFileSync(path.join(dir, 'broken', 'index.js'), 'this is not javascript (');
   fs.mkdirSync(path.join(dir, 'shapeless'));
@@ -245,6 +245,76 @@ test('host: recheck after the tool appears', async () => {
   installed = true;
   await host.recheck();
   assert.equal(host.status()[0].state, STATE.READY);
+});
+
+test('host: recheckMissing finds a tool installed later, and only checks missing tools', async () => {
+  let installed = false;
+  const detects = { fake: 0, other: 0 };
+  const { host, posted } = makeHost();
+  host.register(fakeIntegration({
+    detect: async () => {
+      detects.fake++;
+      return installed ? { ok: true, version: '1.0.0' } : { ok: false, state: 'missing', reason: 'no' };
+    },
+  }));
+  host.register(fakeIntegration({ id: 'other', title: 'Other', detect: async () => (detects.other++, { ok: true, version: '2.0.0' }) }));
+  await host.start();
+  assert.deepEqual(detects, { fake: 1, other: 1 });
+
+  // Still missing: checked again, nothing announced.
+  const announced = () => posted.filter((m) => m.type === 'integrations').length;
+  let before = announced();
+  assert.deepEqual(await host.recheckMissing({ now: 100_000 }), []);
+  assert.deepEqual(detects, { fake: 2, other: 1 }, 'the ready one is left alone');
+  assert.equal(announced(), before);
+
+  // Installed now, but too soon after the last check: nothing runs.
+  installed = true;
+  assert.deepEqual(await host.recheckMissing({ now: 105_000 }), []);
+  assert.equal(detects.fake, 2);
+
+  // Later: found, and the canvas hears about it.
+  before = announced();
+  assert.deepEqual(await host.recheckMissing({ now: 111_000 }), ['fake']);
+  assert.equal(host.status().find((s) => s.id === 'fake').state, STATE.READY);
+  assert.ok(announced() > before);
+  assert.equal(await host.handle({ type: 'fake/echo', value: 1 }), true);
+
+  // Nothing missing any more: no detect at all.
+  assert.deepEqual(await host.recheckMissing({ now: 999_000 }), []);
+  assert.deepEqual(detects, { fake: 3, other: 1 });
+});
+
+test('host: recheckMissing never runs twice at once and never throws', async () => {
+  let release;
+  let calls = 0;
+  const { host } = makeHost();
+  let first = true;
+  host.register(fakeIntegration({
+    detect: () => {
+      calls++;
+      if (first) return (first = false), { ok: false, state: 'missing', reason: 'no' };
+      return new Promise((r) => (release = () => r({ ok: false, state: 'missing', reason: 'still no' })));
+    },
+  }));
+  await host.start();
+  const a = host.recheckMissing({ now: 50_000 });
+  assert.deepEqual(await host.recheckMissing({ now: 90_000 }), [], 'a second call while one runs does nothing');
+  release();
+  assert.deepEqual(await a, []);
+  assert.equal(calls, 2);
+
+  const broken = makeHost();
+  let n = 0;
+  broken.host.register(fakeIntegration({
+    detect: async () => {
+      if (n++ === 0) return { ok: false, state: 'missing', reason: 'no' };
+      throw new Error('detect blew up');
+    },
+  }));
+  await broken.host.start();
+  assert.deepEqual(await broken.host.recheckMissing({ now: 50_000 }), []);
+  assert.equal(broken.host.status()[0].state, STATE.FAILED);
 });
 
 test('host: dispose calls each integration dispose once and survives errors', async () => {
